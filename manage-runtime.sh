@@ -154,6 +154,15 @@ restart_app_containers() {
   dc restart backend frontend websocket queue-short queue-long scheduler
 }
 
+sync_app_assets() {
+  local app_name="${1:-}"
+  if [ -n "${app_name}" ]; then
+    dc exec -T backend bash -c "if [ -d 'apps/${app_name}/${app_name}/public' ]; then mkdir -p 'sites/assets/${app_name}' && cp -rL 'apps/${app_name}/${app_name}/public/.' 'sites/assets/${app_name}/'; fi"
+  else
+    dc exec -T backend bash -c 'for d in apps/*/; do app="$(basename "$d")"; if [ -d "apps/$app/$app/public" ]; then mkdir -p "sites/assets/$app" && cp -rL "apps/$app/$app/public/." "sites/assets/$app/"; fi; done'
+  fi
+}
+
 resolve_repo_url() {
   local target="$1"
   if [[ "${target}" == *"://"* ]] || [[ "${target}" == git@* ]]; then
@@ -185,6 +194,7 @@ install_single_app() {
   fi
 
   dc exec -T backend bench build --app "${app_name}" || dc exec -T backend bench build
+  sync_app_assets "${app_name}"
   dc exec -T backend bench --site "${SITE_NAME}" migrate
   dc exec -T backend bench --site "${SITE_NAME}" clear-cache
 }
@@ -285,11 +295,13 @@ case "${cmd}" in
       dc exec -T backend bash -c "cd apps/${target_app} && git pull --ff-only"
       dc exec -T backend bench setup requirements --python --node
       dc exec -T backend bench build --app "${target_app}"
+      sync_app_assets "${target_app}"
     else
       echo "=== Upgrading all apps ==="
       dc exec -T backend bash -c 'for d in apps/*/; do echo "--> Pulling $d"; git -C "$d" pull --ff-only || true; done'
       dc exec -T backend bench setup requirements --python --node
       dc exec -T backend bench build
+      sync_app_assets
     fi
 
     dc exec -T backend bench --site "${SITE_NAME}" migrate
