@@ -1,0 +1,14 @@
+# Generated runtime secrets and configuration
+.env
+.env.runtime
+
+# Cloned upstream frappe_docker repository
+frappe_docker/
+
+# Host backup archives
+backups/
+
+# Logs and OS artifacts
+*.log
+.DS_Store
+Thumbs.db
