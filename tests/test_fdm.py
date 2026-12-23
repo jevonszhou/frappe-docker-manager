@@ -160,3 +160,87 @@ class SiteSelectionTests(unittest.TestCase):
             backup.assert_not_called(); site.assert_not_called()
         with patch.object(m,'exec',return_value='frappe.local\n'),patch.object(m,'backup'),patch.object(m,'site') as site,patch('fdm.sys.stdin.isatty',return_value=True),patch('builtins.input',return_value='y'):
             m.image_app('uninstall',['hrms']); site.assert_called_once_with('uninstall-app','hrms','--yes')
+
+class RegistryTests(unittest.TestCase):
+    def test_education_plan(self):
+        from fdm import Manager, CAT, declared_dependencies
+        from unittest.mock import patch
+        from packaging.specifiers import SpecifierSet
+        m=Manager(pathlib.Path('/tmp/nonexistent-fdm-test'))
+        deps=declared_dependencies('[tool.bench.frappe-dependencies]\nfrappe=">=16.0.0,<17.0.0"','required_apps=["erpnext"]')
+        self.assertIn('16.68.0',SpecifierSet(deps['frappe']))
+        self.assertEqual(CAT['education'][0],'https://github.com/frappe/education')
+        with patch.object(m,'bench',return_value='frappe 16.68.0\nerpnext 16.64.0'),patch.object(m,'local_metadata',return_value={}),patch.object(m,'exec'),patch('fdm.stable_tags',return_value=['v16.1.0']),patch('fdm.resolve_ref',return_value='refs/tags/v16.1.0'),patch('fdm.remote_metadata',return_value=('abc',deps,'16.1.0')):
+            order,selected,_=m.dependency_plan(['education'],['frappe','erpnext'],{'frappe','erpnext'},{},None,'install',{})
+            self.assertEqual(order,['frappe','erpnext','education']); self.assertEqual(selected,{'education':'v16.1.0'})
+    def test_registry_roundtrip(self):
+        from fdm import registry_command,load_registry,CAT
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            try:
+                with patch('fdm.run'):
+                    registry_command(root,'add','my_app','https://github.com/example/my_app')
+                load_registry(root); self.assertIn('my_app',CAT)
+                registry_command(root,'remove','my_app'); load_registry(root); self.assertNotIn('my_app',CAT)
+            finally: load_registry(root)
+    def test_registry_rejects_unsafe(self):
+        from fdm import registry_url,registry_command
+        for url in ('ext::evil','https://github.com/user/repo?x=1','https://user@github.com/a/b'):
+            with self.assertRaises(ValueError): registry_url(url)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError): registry_command(pathlib.Path(d),'add','education','https://github.com/a/b')
+
+class OnlineSourceTests(unittest.TestCase):
+    def test_search_filters_and_orders(self):
+        import io,json
+        from unittest.mock import patch
+        from fdm import online_search
+        items=[dict(name='demo',html_url='https://github.com/'+owner+'/demo',fork=fork) for owner,fork in [('other',False),('frappe',False),('forker',True)]]
+        with patch('urllib.request.urlopen',return_value=io.BytesIO(json.dumps({'items':items}).encode())):
+            self.assertEqual(online_search('demo'),['https://github.com/frappe/demo','https://github.com/other/demo'])
+    def test_url_and_ref(self):
+        from fdm import normalize_install_sources
+        from unittest.mock import patch
+        with patch('fdm.register_source') as reg:
+            self.assertEqual(normalize_install_sources(pathlib.Path('/tmp'),['https://github.com/example/my-app.git@v1.2.3']),['my_app@v1.2.3'])
+            reg.assert_called_once_with(pathlib.Path('/tmp'),'my_app','https://github.com/example/my-app')
+    def test_conflict(self):
+        from fdm import register_source
+        with self.assertRaises(ValueError): register_source(pathlib.Path('/tmp'),'education','https://github.com/other/education')
+    def test_discovery_requires_confirmation(self):
+        from fdm import discover_repo
+        from unittest.mock import patch
+        with patch('fdm.online_search',return_value=['https://github.com/other/demo']),patch('fdm.sys.stdin.isatty',return_value=False),patch('fdm.register_source') as reg:
+            with self.assertRaises(ValueError): discover_repo(pathlib.Path('/tmp'),'demo')
+            reg.assert_not_called()
+    def test_discovery_selected(self):
+        from fdm import discover_repo
+        from unittest.mock import patch
+        with patch('fdm.online_search',return_value=['https://github.com/other/demo']),patch('fdm.sys.stdin.isatty',return_value=True),patch('builtins.input',return_value='1'),patch('fdm.register_source') as reg:
+            discover_repo(pathlib.Path('/tmp'),'demo'); reg.assert_called_once_with(pathlib.Path('/tmp'),'demo','https://github.com/other/demo')
+
+class ToolUpdateTests(unittest.TestCase):
+    def test_version_order(self):
+        from fdm import tool_version_key
+        self.assertGreater(tool_version_key('0.2.11-alpha'),tool_version_key('0.2.9-alpha'))
+        self.assertGreater(tool_version_key('0.2.11'),tool_version_key('0.2.11-alpha'))
+    def test_static_version(self):
+        from fdm import tool_version
+        self.assertEqual(tool_version('VERSION="0.2.12-alpha"'),'0.2.12-alpha')
+        with self.assertRaises(ValueError): tool_version('VERSION="bad"')
+    def test_local_git_update(self):
+        import fdm, subprocess, os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            home=pathlib.Path(d); upstream=home/'upstream'; upstream.mkdir()
+            def git(*args): subprocess.run(['git','-C',str(upstream),*args],check=True,stdout=subprocess.DEVNULL)
+            git('init','-b','main'); git('config','user.name','test'); git('config','user.email','test@example.com')
+            (upstream/'fdm.py').write_text('VERSION="0.2.12-alpha"\n')
+            (upstream/'install.sh').write_text('printf installed > "$HOME/marker"\n')
+            git('add','.'); git('commit','-m','test')
+            with patch.object(fdm,'TOOL_REPO',str(upstream)),patch.dict(os.environ,{'HOME':d}):
+                fdm.self_update(check=True); self.assertFalse((home/'marker').exists())
+                fdm.self_update(yes=True); self.assertEqual((home/'marker').read_text(),'installed')
+                (home/'.local/share/fdm/source/fdm.py').write_text('dirty')
+                with self.assertRaises(ValueError): fdm.self_update(check=True)

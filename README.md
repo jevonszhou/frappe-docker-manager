@@ -1,4 +1,4 @@
-# Frappe Docker Manager v0.2.8-alpha
+# Frappe Docker Manager v0.2.11-alpha
 
 中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
 
@@ -16,6 +16,61 @@ fdm list
 ```
 
 安装器备份旧 CLI。不要在已有部署目录执行 `fdm install`。公网访问需要另设 HTTPS 反向代理。
+
+## v0.2.11-alpha：GitHub 工具安装与升级
+
+仓库发布后，可在 Debian 上执行（无需 Docker 停机）：
+
+```sh
+mkdir -p ~/github
+ git clone https://github.com/jevonszhou/frappe-docker-manager.git ~/github/frappe-docker-manager
+cd ~/github/frappe-docker-manager
+sh install.sh
+export PATH="$HOME/.local/bin:$PATH"
+fdm --version
+fdm check-update
+fdm self-update
+```
+
+`check-update` 获取 main 的源码版本，不安装；`self-update --yes` 明确授权非交互升级。默认询问确认。工具独立源码缓存为 `~/.local/share/fdm/source`，使用 fetch + fast-forward merge（等效于 pull --ff-only 的更新策略），检查 origin、工作区、分支及 commit；只升级更高版本，不降级。同版本的新 commit 不自动安装。版本号支持 X.Y.Z 和 X.Y.Z-alpha。main 是受信任的源码渠道，不是 Release 签名验证；发布者须先推送新版本。网络错误或本地修改时停止。安装器保留旧 CLI 备份。工具升级锁独立于部署锁，不操作 Docker 或站点。
+
+手动更新已有源码仓库：
+
+```sh
+cd ~/github/frappe-docker-manager
+git pull --ff-only origin main
+sh install.sh
+fdm --version
+```
+
+## v0.2.10-alpha：直接 URL 安装与在线搜索
+
+```sh
+fdm app search education
+fdm app install https://github.com/frappe/education.git
+fdm app install https://github.com/frappe/education --tag v16.1.0
+fdm app install https://github.com/frappe/education@v16.1.0
+fdm app install my_app
+```
+
+直接 URL 安装仅支持持久化模式及 HTTPS GitHub 地址；仓库名转换为小写 APP 标识（连字符转下划线），不同标识请先手动登记。显式 URL 会登记仓库，即使后续安装失败也保留登记。未知 APP（含依赖）搜索公开、非归档、非 fork 的同名仓库，优先展示 frappe 组织，必须交互确认；非交互请明确指定 URL 或提前登记。搜索不安装、不登记。使用 GitHub 公共 REST API，无需 token，受网络和限额影响。候选并非安全认证，安装前须信任源码；后续沿用正式标签、Hooks 标识和依赖预检。交互仍持锁。
+
+## v0.2.9-alpha：Education 与仓库登记
+
+Education 官方 v16.1.0 声明 Frappe >=16.0.0,<17.0.0，Python >=3.10，Hooks 要求 ERPNext。当前 Frappe 16.68.0 / ERPNext 16.64.0 满足已核实的声明；尚未进行 Docker 实机安装。默认自动筛选正式标签，不固定版本。
+
+```sh
+fdm app releases education
+fdm app branches education
+fdm app install education
+fdm app install education --tag v16.1.0
+fdm app registry list
+fdm app registry add my_app https://github.com/OWNER/my_app
+fdm app install my_app
+fdm app registry remove my_app
+```
+
+自定义登记保存在部署目录 registry.json，升级 CLI 不覆盖；只允许明确的 HTTPS GitHub 仓库地址，不允许覆盖内置登记。删除登记不会卸载 APP。新增内置 Education、Builder、Drive、Gameplan、Wiki、Print Designer、Webshop、Lending；除 Education 外未逐一验证 v16 兼容性。未知仓库可在线搜索并由用户确认，或直接提供 URL。动态安装仍仅限持久化模式。
 
 ## v0.2.8-alpha：自动识别单站点
 
@@ -68,6 +123,10 @@ fdm restart
 
 ## 版本记录
 
+- 0.2.11-alpha：GitHub main 版本检查、独立源码缓存及工具自更新。
+- 0.2.10-alpha：直接 URL 安装、未知 APP 与依赖在线搜索、README 同步。
+- 0.2.9-alpha：Education 与自定义仓库登记。
+
 - 0.2.8-alpha：自动识别单站点、卸载改用 y/N 确认、镜像模式命令统一、README 同步。
 - 0.2.7-alpha：自动正式标签排序、递归兼容候选搜索、缺失依赖自动安装、复用未安装源码、README 重写。
 - 0.2.6-alpha：递归依赖声明、Payments、反向依赖保护、操作记录。
@@ -80,4 +139,4 @@ fdm restart
 
 ## 测试与限制
 
-`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Docker 集成测试、自动回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。APP 目录限内置仓库清单。GitHub 尚未发布。
+`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Docker 集成测试、自动回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。GitHub 尚未发布。

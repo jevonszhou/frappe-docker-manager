@@ -1,7 +1,55 @@
 #!/usr/bin/env python3
 import ast, tempfile, tomllib, argparse, contextlib, getpass, json, os, re, subprocess, sys, time, pathlib, hashlib, fcntl
 P=pathlib.Path
-VERSION="0.2.8-alpha"
+VERSION="0.2.11-alpha"
+
+TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
+
+def tool_version(source):
+    tree=ast.parse(source)
+    for node in tree.body:
+        if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='VERSION' for t in node.targets):
+            value=ast.literal_eval(node.value)
+            if isinstance(value,str) and re.fullmatch(r'\d+\.\d+\.\d+(?:-alpha)?',value): return value
+    raise ValueError('远程源码缺少有效版本号')
+
+def tool_version_key(value):
+    base,_,suffix=value.partition('-')
+    return (*map(int,base.split('.')),not suffix)
+
+def tool_git(*args, capture=False):
+    return subprocess.run(['git',*map(str,args)],check=True,text=True,stdout=subprocess.PIPE if capture else None,timeout=180,env={**os.environ,'GIT_TERMINAL_PROMPT':'0'}).stdout
+
+def self_update(check=False, yes=False):
+    # Dedicated checkout; never touch the deployment repository or data volumes.
+    cache=P.home()/'.local/share/fdm'; cache.mkdir(parents=True,exist_ok=True,mode=0o700)
+    repo=cache/'source'
+    with operation_lock(cache,30):
+        if not repo.exists():
+            with tempfile.TemporaryDirectory(dir=cache) as temp:
+                staged=P(temp)/'source'
+                tool_git('clone','--branch','main','--single-branch',TOOL_REPO,staged)
+                staged.rename(repo)
+        if tool_git('-C',repo,'rev-parse','--show-toplevel',capture=True).strip()!=str(repo.resolve()): raise ValueError('工具源码目录不是独立 Git 仓库')
+        if tool_git('-C',repo,'remote','get-url','origin',capture=True).strip()!=TOOL_REPO: raise ValueError('工具仓库 origin 不匹配')
+        if tool_git('-C',repo,'status','--porcelain',capture=True).strip(): raise ValueError('工具源码存在本地修改，请人工处理')
+        if tool_git('-C',repo,'branch','--show-current',capture=True).strip()!='main': raise ValueError('工具源码不在 main 分支')
+        tool_git('-C',repo,'fetch','origin','main')
+        commit=tool_git('-C',repo,'rev-parse','FETCH_HEAD',capture=True).strip()
+        source=tool_git('-C',repo,'show',commit+':fdm.py',capture=True)
+        remote=tool_version(source)
+        print(f'当前版本：{VERSION}；GitHub main：{remote}；Commit：{commit}')
+        if tool_version_key(remote)<=tool_version_key(VERSION):
+            print('没有更高版本；不覆盖当前工具。'); return
+        if check: print('发现更新，可执行 fdm self-update'); return
+        if not yes and (not sys.stdin.isatty() or input('信任上述仓库并升级工具？[y/N]: ').strip().lower()!='y'):
+            print('取消升级'); return
+        tool_git('-C',repo,'merge','--ff-only',commit)
+        if tool_git('-C',repo,'rev-parse','HEAD',capture=True).strip()!=commit: raise ValueError('源码 Commit 不一致')
+        if (repo/'fdm.py').read_text()!=source: raise ValueError('源码内容不一致')
+        compile(source,str(repo/'fdm.py'),'exec')
+        subprocess.run(['sh',str(repo/'install.sh')],check=True,cwd=repo)
+        print('工具升级完成；请执行 fdm --version')
 
 class LockTimeout(RuntimeError):
     pass
@@ -64,8 +112,96 @@ def requirements_args(helptext, app):
         return ("setup", "requirements", "--app", app)
     raise ValueError("当前 Bench 不支持按 APP 更新依赖；禁止全局更新")
 
-CAT={k: [f'https://github.com/frappe/{k}', b] for k,b in [('erpnext','version-16'),('hrms','version-16'),('crm','main'),('lms','main'),('helpdesk','main'),('telephony','main'),('insights','main'),('payments','main')]}
+CAT={k: [f'https://github.com/frappe/{k}', b] for k,b in [('erpnext','version-16'),('hrms','version-16'),('crm','main'),('lms','main'),('helpdesk','main'),('telephony','main'),('insights','main'),('payments','main'),('education','version-16'),('builder','main'),('drive','main'),('gameplan','main'),('wiki','main'),('print_designer','main'),('webshop','main'),('lending','version-16')]}
 CAT['frappe_translation']=['https://github.com/jevonszhou/frappe_translation','main']
+BUILTIN_CAT = dict(CAT)
+
+def registry_url(url):
+    # Restrict to explicit HTTPS GitHub repositories; no credentials or Git transport helpers.
+    return valid(url, r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
+
+def load_registry(root):
+    CAT.clear(); CAT.update(BUILTIN_CAT)
+    path=root/'registry.json'
+    data=json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(data,dict): raise ValueError('registry.json 格式错误')
+    for name,url in data.items():
+        valid(name,r'[a-z][a-z0-9_]*')
+        if name in BUILTIN_CAT or name=='frappe': raise ValueError('禁止覆盖内置 APP: '+name)
+        CAT[name]=[registry_url(url),'main']
+    return data
+
+def registry_command(root, action, name=None, url=None):
+    data=load_registry(root)
+    if action=='list':
+        for n,(u,_) in sorted(CAT.items()): print(n,u,'custom' if n in data else 'builtin')
+        return
+    valid(name,r'[a-z][a-z0-9_]*')
+    if action=='add':
+        if name in CAT or name=='frappe': raise ValueError('APP 已登记或为保留名称: '+name)
+        url=registry_url(url)
+        run('git','ls-remote','--exit-code',url,'HEAD',capture=True)
+        data[name]=url
+    elif action=='remove':
+        if name not in data: raise ValueError('只能删除自定义登记: '+name)
+        del data[name]
+    write(root/'registry.json',json.dumps(data,indent=2))
+    print('仓库登记已更新；未修改 APP 或站点')
+
+def canonical_url(url):
+    url=registry_url(url.rstrip('/')).removesuffix('.git')
+    if any(part in ('.','..','') for part in url.split('/')[3:]): raise ValueError('非法仓库路径')
+    return url
+
+def online_search(name):
+    from urllib.request import Request, urlopen
+    from urllib.parse import urlencode
+    from urllib.error import URLError
+    valid(name,r'[a-z][a-z0-9_]*')
+    query=urlencode({'q':name+' in:name archived:false fork:false','per_page':30})
+    try:
+        with urlopen(Request('https://api.github.com/search/repositories?'+query,headers={'Accept':'application/vnd.github+json','User-Agent':'Frappe-Docker-Manager'}),timeout=15) as response:
+            data=json.load(response)
+    except (URLError,TimeoutError,ValueError) as e: raise ValueError('GitHub 搜索失败（网络或 API 限额）；可直接指定仓库 URL') from e
+    results=[]
+    for item in data.get('items',[]):
+        if item.get('private') or item.get('archived') or item.get('fork'): continue
+        if item.get('name','').lower().replace('-','_')!=name: continue
+        try: url=canonical_url(item['html_url'])
+        except (ValueError,KeyError): continue
+        if url not in results: results.append(url)
+    return sorted(results,key=lambda u:(not u.lower().startswith('https://github.com/frappe/'),u.lower()))
+
+def discover_repo(root,name):
+    urls=online_search(name)
+    if not urls: raise ValueError('未找到同名公开仓库: '+name+'；请直接指定 URL 或登记仓库')
+    for i,url in enumerate(urls,1): print(f'{i}. {url}')
+    if not sys.stdin.isatty(): raise ValueError('非交互环境请明确指定仓库 URL')
+    choice=input('选择并信任仓库编号（回车取消）: ').strip()
+    if not choice.isdecimal() or not 1<=int(choice)<=len(urls): raise ValueError('取消仓库选择')
+    register_source(root,name,urls[int(choice)-1])
+
+def register_source(root,name,url):
+    url=canonical_url(url); valid(name,r'[a-z][a-z0-9_]*')
+    if name=='frappe': raise ValueError('禁止覆盖 Framework')
+    if name in CAT:
+        if canonical_url(CAT[name][0]).lower()!=url.lower(): raise ValueError('APP 名称与已登记仓库冲突: '+name)
+        return
+    registry_command(root,'add',name,url)
+    CAT[name]=[url,'main']
+
+def normalize_install_sources(root,names):
+    result=[]
+    for item in names:
+        source,sep,ref=item.partition('@')
+        if source.startswith('https://'):
+            url=canonical_url(source)
+            name=valid(url.rsplit('/',1)[-1].lower().replace('-','_'),r'[a-z][a-z0-9_]*')
+            register_source(root,name,url)
+            result.append(name+(sep+ref if sep else ''))
+        else: result.append(item)
+    return result
+
 def run(*args, capture=False, cwd=None):
     return subprocess.run(list(map(str,args)),check=True,cwd=cwd,text=True,stdout=subprocess.PIPE if capture else None).stdout
 
@@ -132,6 +268,8 @@ def remote_metadata(url, ref, name):
             files=run('git','-C',d,'ls-tree','--name-only','FETCH_HEAD',path,capture=True)
             return run('git','-C',d,'show','FETCH_HEAD:'+path,capture=True) if files.strip() else ''
         py=read('pyproject.toml'); hooks=read(name+'/hooks.py')
+        if not hooks: raise CompatibilityError('仓库缺少目标 APP hooks.py: '+name)
+        if py and tomllib.loads(py).get('project',{}).get('name',name).replace('-','_')!=name: raise CompatibilityError('仓库 APP 标识不匹配: '+name)
         version=tomllib.loads(py).get('project',{}).get('version') if py else None
         if not version:
             match=re.search(r'''(?m)^__version__\s*=\s*['"]([^'"]+)['"]''',read(name+'/__init__.py'))
@@ -231,7 +369,7 @@ class Manager:
                     remote_name,target=plans[n]; url=self.exec('git','-C','apps/'+n,'remote','get-url',remote_name,capture=True).strip()
                     sha,deps,version=remote(n,url,target); pins[n]=sha
                 elif n not in available:
-                    if n not in CAT: raise ValueError('未知依赖 APP: '+n+'；请先登记仓库')
+                    if n not in CAT: discover_repo(self.root,n)
                     url,_=CAT[n]; branch=explicit.get(n) or (ref if action=='install' and n in names else None)
                     if not branch or branch=='latest':
                         if n not in choices: raise NeedRelease(n)
@@ -468,11 +606,32 @@ def main():
     app=sub.add_parser('app'); actions=app.add_subparsers(dest='action',required=True)
     for action in ('install','update','uninstall','remove'):
         q=actions.add_parser(action); q.add_argument('names',nargs='*'); q.add_argument('--ref','--tag','--branch',dest='ref'); q.add_argument('--dirty',choices=['ask','abort','stash','backup'],default='ask'); q.add_argument('--all',action='store_true'); q.add_argument('--latest',action='store_true',help='安装时自动选择兼容正式标签（默认）')
+    reg=actions.add_parser('registry').add_subparsers(dest='registry_action',required=True)
+    reg.add_parser('list')
+    add=reg.add_parser('add'); add.add_argument('name'); add.add_argument('url')
+    reg.add_parser('remove').add_argument('name')
+    for action in ('releases','branches','search'): actions.add_parser(action).add_argument('name')
     sub.add_parser('migrate')
-    a=p.parse_args(); root=P(a.root).expanduser().resolve(); root.mkdir(parents=True,mode=0o700,exist_ok=True)
+    sub.add_parser('check-update',help='检查 GitHub 工具版本')
+    su=sub.add_parser('self-update',help='从 GitHub 更新工具'); su.add_argument('--yes',action='store_true')
+    a=p.parse_args();
+    if a.cmd in ('check-update','self-update'): return self_update(a.cmd=='check-update',getattr(a,'yes',False))
+    root=P(a.root).expanduser().resolve(); root.mkdir(parents=True,mode=0o700,exist_ok=True)
     os.umask(0o077)
     if a.cmd=='doctor': return doctor(root)
     with operation_lock(root,a.lock_timeout,shared=a.cmd in ('status','list','available','version')):
+        load_registry(root)
+        if a.cmd=='app' and a.action=='search':
+            urls=online_search(a.name)
+            print('\n'.join(urls) if urls else '未找到同名公开仓库')
+            return
+        if a.cmd=='app' and a.action=='registry': return registry_command(root,a.registry_action,getattr(a,'name',None),getattr(a,'url',None))
+        if a.cmd=='app' and a.action in ('releases','branches'):
+            if a.name not in CAT: raise ValueError('未知 APP: '+a.name)
+            url=CAT[a.name][0]
+            if a.action=='releases': print('\n'.join(stable_tags(url)))
+            else: print(run('git','ls-remote','--heads',url,capture=True),end='')
+            return
         m=Manager(root)
         if a.cmd=='install': return m.install(a.mode)
         if not m.c: raise ValueError('尚未初始化')
@@ -485,6 +644,7 @@ def main():
             if m.c['mode']!='persistent' and a.action in ('install','uninstall'):
                 if a.ref or a.latest or any('@' in n for n in names): raise ValueError('镜像模式不支持指定 APP 版本')
                 return m.image_app(a.action,names)
+            if a.action=='install': names=normalize_install_sources(root,names)
             return m.dynamic(a.action,names,a.ref,a.dirty)
         if a.cmd=='migrate':
             with m.maintenance(): m.site('migrate')
@@ -509,7 +669,7 @@ if __name__=='__main__':
     try:
         result=main()
         if isinstance(result,int): sys.exit(result)
-    except (ValueError,RuntimeError,OSError,subprocess.CalledProcessError) as e:
+    except (ValueError,RuntimeError,OSError,subprocess.CalledProcessError,subprocess.TimeoutExpired) as e:
         if '--debug' in sys.argv:
             import traceback
             for frame in traceback.extract_tb(e.__traceback__):
