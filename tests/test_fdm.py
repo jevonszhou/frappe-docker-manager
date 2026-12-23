@@ -236,7 +236,7 @@ class ToolUpdateTests(unittest.TestCase):
             home=pathlib.Path(d); upstream=home/'upstream'; upstream.mkdir()
             def git(*args): subprocess.run(['git','-C',str(upstream),*args],check=True,stdout=subprocess.DEVNULL)
             git('init','-b','main'); git('config','user.name','test'); git('config','user.email','test@example.com')
-            (upstream/'fdm.py').write_text('VERSION="0.2.12-alpha"\n')
+            (upstream/'fdm.py').write_text('VERSION="0.2.13-alpha"\n')
             (upstream/'install.sh').write_text('printf installed > "$HOME/marker"\n')
             git('add','.'); git('commit','-m','test')
             with patch.object(fdm,'TOOL_REPO',str(upstream)),patch.dict(os.environ,{'HOME':d}):
@@ -244,3 +244,35 @@ class ToolUpdateTests(unittest.TestCase):
                 fdm.self_update(yes=True); self.assertEqual((home/'marker').read_text(),'installed')
                 (home/'.local/share/fdm/source/fdm.py').write_text('dirty')
                 with self.assertRaises(ValueError): fdm.self_update(check=True)
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        from fdm import Manager
+        from unittest.mock import Mock
+        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.m=Manager(pathlib.Path(self.tmp.name)); self.m.c={'site':'frappe.local'}
+        self.m.installed_apps=Mock(return_value=['frappe'])
+        self.m.revisions=Mock(return_value={'frappe':'abc','new':'xyz'})
+        self.m.exec=Mock(); self.m.site=Mock(); self.m.dc=Mock()
+        self.r=dict(site='frappe.local',action='install',site_changed=False,status='failed',installed_before=['frappe'],revisions_before={'frappe':'abc'},running_before=['frontend'],maintenance_before=False)
+    def test_recover(self):
+        self.m.recover_pre_site(self.r)
+        self.assertEqual(self.r['status'],'recovered')
+        self.m.dc.assert_any_call('start','frontend')
+        self.m.site.assert_any_call('set-maintenance-mode','off')
+    def test_database_boundary(self):
+        self.r['site_changed']=True
+        with self.assertRaises(ValueError): self.m.recover_pre_site(self.r)
+        self.m.dc.assert_not_called()
+    def test_changed_revision(self):
+        self.m.revisions.return_value={'frappe':'different'}
+        with self.assertRaises(ValueError): self.m.recover_pre_site(self.r)
+        self.m.dc.assert_not_called()
+    def test_dependency_failure(self):
+        self.m.exec.side_effect=RuntimeError('dependency')
+        with self.assertRaises(RuntimeError): self.m.recover_pre_site(self.r)
+        self.m.dc.assert_not_called()
+    def test_prior_maintenance(self):
+        self.r['maintenance_before']=True
+        self.m.recover_pre_site(self.r)
+        self.assertNotIn(('set-maintenance-mode','off'),[c.args for c in self.m.site.call_args_list])

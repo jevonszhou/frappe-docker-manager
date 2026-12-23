@@ -1,4 +1,4 @@
-# Frappe Docker Manager v0.2.11-alpha
+# Frappe Docker Manager v0.2.12-alpha
 
 中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
 
@@ -121,7 +121,22 @@ fdm restart
 
 `fdm doctor` 检查锁；`--lock-timeout 120` 调整等待；`--debug` 输出异常调用位置。交互仍持锁，不要删除 `.lock`。失败可能保留维护模式及停止的服务，检查 `operation.json`、站点 APP、依赖和迁移状态后人工恢复，不自动回滚。不要删除数据卷。密码保存在本地权限受限配置，不提交运行目录。
 
+### v0.2.12-alpha 安装失败恢复
+
+持久化模式新 APP 使用 `bench get-app --skip-assets` 下载及安装依赖，校验 Commit 后单独执行 `bench build --app APP`，并不跳过最终构建。失败记录包含阶段、原 APP 清单、版本及原运行服务。仅在尚未尝试站点安装/迁移、原 APP 清单与版本一致且 `uv pip check` 通过时尝试自动恢复原运行服务；保留原维护状态及失败源码。仍需人工验证网页、资源及业务功能；不回滚 Python/Node 环境或静态资源。
+
+```sh
+fdm doctor
+fdm recover
+fdm status
+fdm list
+```
+
+`recover` 仅适用于具有新版完整基线的失败安装记录，不适用于旧版记录、更新、卸载或已开始站点安装的操作。旧版失败需人工确认站点 APP、依赖、原版本及迁移状态，确认无未完成变更后执行 `fdm start`、`fdm restart`，再用 `docker exec -u frappe frappe-backend-1 bench --site frappe.local set-maintenance-mode off`（容器及站点名按实际修改）。检查网页与日志。修复上游构建问题后可重新执行原安装命令，复用源码；尚无独立 `--resume`。不要删除数据卷。
+
 ## 版本记录
+
+- 0.2.12-alpha：分离 APP 下载与构建、阶段记录、受限的安装失败服务恢复及 recover 命令。
 
 - 0.2.11-alpha：GitHub main 版本检查、独立源码缓存及工具自更新。
 - 0.2.10-alpha：直接 URL 安装、未知 APP 与依赖在线搜索、README 同步。

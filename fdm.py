@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import ast, tempfile, tomllib, argparse, contextlib, getpass, json, os, re, subprocess, sys, time, pathlib, hashlib, fcntl
 P=pathlib.Path
-VERSION="0.2.11-alpha"
+VERSION="0.2.12-alpha"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -325,22 +325,73 @@ class Manager:
                 if n not in versions: raise ValueError('无法识别 APP 版本: '+n)
                 result[n]='image:'+self.c['image']+':'+self.c['tag']+':'+versions[n]
         return result
+    def installed_apps(self):
+        return sorted({line.split()[0] for line in self.site('list-apps',capture=True).splitlines() if line.strip()})
+    def operation_record(self, record, **changes):
+        record.update(changes, time=time.time())
+        write(self.root/'operation.json',json.dumps(record,indent=2))
+    def recover_pre_site(self, record):
+        if record.get('site')!=self.c['site'] or record.get('action')!='install' or record.get('site_changed') is not False:
+            raise ValueError('无法确认未变更站点数据库，禁止自动恢复')
+        if record.get('status') not in ('in_progress','failed','recovering'):
+            raise ValueError('没有可恢复的安装操作')
+        if self.installed_apps()!=record['installed_before']:
+            raise ValueError('站点 APP 清单发生变化，禁止自动恢复')
+        current=self.revisions()
+        if any(current.get(n)!=rev for n,rev in record['revisions_before'].items()):
+            raise ValueError('原有 APP 版本发生变化，禁止自动恢复')
+        self.exec('uv','pip','check','--python','/home/frappe/frappe-bench/env/bin/python')
+        self.site('clear-cache'); self.site('clear-website-cache')
+        self.operation_record(record,status='recovering')
+        try:
+            self.dc('restart','backend')
+            services=record['running_before']
+            if services: self.dc('start',*services)
+            if not record['maintenance_before']: self.site('set-maintenance-mode','off')
+            self.operation_record(record,status='recovered',phase='service_recovery')
+        except Exception:
+            self.site('set-maintenance-mode','on')
+            raise
+        print('原有服务已尝试恢复；请验证网页和静态资源。失败 APP 源码保留。',flush=True)
+    def recover(self):
+        path=self.root/'operation.json'
+        if not path.exists(): raise ValueError('无操作记录')
+        record=json.loads(path.read_text())
+        if not all(k in record for k in ('installed_before','revisions_before','running_before','maintenance_before')):
+            raise ValueError('旧版记录缺少恢复基线，请按 README 手动检查恢复')
+        self.recover_pre_site(record)
     @contextlib.contextmanager
-    def maintenance(self):
+    def maintenance(self, record=None):
+        services=('frontend','scheduler','queue-short','queue-long','websocket')
+        running=[n for n in self.dc('ps','--services','--status','running',capture=True).split() if n in services]
+        config=json.loads(self.exec('cat','sites/'+self.c['site']+'/site_config.json',capture=True))
+        prior=bool(config.get('maintenance_mode',0))
+        if record is not None:
+            self.operation_record(record,running_before=running,maintenance_before=prior,phase='backup')
         self.site('set-maintenance-mode','on')
         try:
-            self.dc('stop','frontend','scheduler','queue-short','queue-long','websocket')
-            self.backup()
+            if running: self.dc('stop',*running)
+            backup=self.backup()
+            if record is not None: self.operation_record(record,backup=str(backup),phase='prepared')
         except Exception:
-            self.dc('up','-d')
-            self.site('set-maintenance-mode','off')
+            if running: self.dc('start',*running)
+            if not prior: self.site('set-maintenance-mode','off')
             raise
         try:
             yield
             self.dc('restart','backend')
+            # Successful operations also recover services stopped by an earlier failed install.
             self.dc('up','-d')
             self.site('set-maintenance-mode','off')
         except Exception:
+            if record is not None:
+                self.operation_record(record,status='failed')
+                if record.get('action')=='install' and record.get('site_changed') is False:
+                    try: self.recover_pre_site(record)
+                    except Exception as err:
+                        self.operation_record(record,status='failed',recovery_error=type(err).__name__)
+                        print('自动恢复检查未通过，保留维护模式；请人工检查。',file=sys.stderr)
+                    raise
             print('变更阶段失败：保持维护模式，请检查 APP 状态后手动恢复。',file=sys.stderr)
             raise
     def local_metadata(self,n):
@@ -492,18 +543,28 @@ class Manager:
         if action=='update' or (action=='install' and any(n in available and n not in installed for n in names)):
             helptext=self.bench('setup','requirements','--help',capture=True)
             requirements_args(helptext, next(iter(plans),names[0]))
-        write(self.root/'operation.json',json.dumps(dict(action=action,apps=names,status='in_progress',time=time.time())))
-        with self.maintenance():
+        if action in ('install','update') and any(n not in available for n in names):
+            if '--skip-assets' not in self.bench('get-app','--help',capture=True):
+                raise ValueError('当前 Bench 不支持分阶段 get-app --skip-assets')
+        record=dict(action=action,apps=names,status='in_progress',site=self.c['site'],site_changed=False,installed_before=sorted(installed),revisions_before=self.revisions())
+        self.operation_record(record,phase='preflight')
+        with self.maintenance(record):
             for n in names:
+                self.operation_record(record,phase='app_prepare',current_app=n)
                 print('执行 '+action+': '+n,flush=True)
                 if action=='install' or (action=='update' and n not in plans):
                     if n not in available:
-                        url,branch=CAT[n]; self.bench('get-app','--branch',selected[n],url); available.append(n)
+                        url,branch=CAT[n]; self.bench('get-app','--skip-assets','--branch',selected[n],url); available.append(n)
                         if self.exec('git','-C','apps/'+n,'rev-parse','HEAD',capture=True).strip()!=pins[n]: raise ValueError('远程版本已变化，请重新预检: '+n)
+                        self.operation_record(record,phase='assets')
+                        self.bench('build','--app',n)
                     elif n not in installed and n in available and n not in ('frappe','erpnext'):
                         self.bench(*requirements_args(helptext,n))
+                        self.operation_record(record,phase='assets')
                         self.bench('build','--app',n)
-                    if n not in installed: self.site('install-app',n); installed.add(n)
+                    if n not in installed:
+                        self.operation_record(record,phase='site_install',site_changed=True)
+                        self.site('install-app',n); installed.add(n)
                 elif action=='update':
                     remote,target=plans[n]
                     if n in dirty_apps:
@@ -511,9 +572,9 @@ class Manager:
                         self.exec('git','-C','apps/'+n,'stash','push','--include-untracked','-m','fdm-before-update-'+str(time.time_ns()))
                         stash=self.exec('git','-C','apps/'+n,'rev-parse','refs/stash',capture=True).strip()
                         dest=self.root/'code-backups'; dest.mkdir(mode=0o700,exist_ok=True)
-                        record=dest/(n+'-'+str(time.time_ns())+'.json')
-                        write(record,json.dumps(dict(app=n,head=before,stash=stash,target=target)))
-                        print('本地修改保存在 Git stash（不自动恢复）: '+stash+'; '+str(record),flush=True)
+                        stash_record=dest/(n+'-'+str(time.time_ns())+'.json')
+                        write(stash_record,json.dumps(dict(app=n,head=before,stash=stash,target=target)))
+                        print('本地修改保存在 Git stash（不自动恢复）: '+stash+'; '+str(stash_record),flush=True)
                     if self.exec('git','-C','apps/'+n,'status','--porcelain',capture=True).strip(): raise ValueError('工作区仍有修改: '+n)
                     self.exec('git','-C','apps/'+n,'fetch',remote,target)
                     if self.exec('git','-C','apps/'+n,'rev-parse','FETCH_HEAD^{commit}',capture=True).strip()!=pins[n]: raise ValueError('远程版本已变化: '+n)
@@ -524,11 +585,12 @@ class Manager:
                 elif action=='uninstall': self.site('uninstall-app',n,'--yes')
                 elif action=='remove': self.bench('remove-app',n)
             self.exec('uv','pip','check','--python','/home/frappe/frappe-bench/env/bin/python')
+            self.operation_record(record,phase='migrate',site_changed=True)
             self.site('migrate')
             self.site('clear-cache')
             self.site('clear-website-cache')
         self.c['apps']=self.exec('ls','apps',capture=True).split(); self.save()
-        write(self.root/'operation.json',json.dumps(dict(action=action,apps=names,status='completed',time=time.time())))
+        self.operation_record(record,status='completed',phase='completed')
     def site(self,*args,capture=False): return self.bench('--site',self.c['site'],*args,capture=capture)
     def build(self,apps):
         refs={}
@@ -611,7 +673,7 @@ def main():
     add=reg.add_parser('add'); add.add_argument('name'); add.add_argument('url')
     reg.add_parser('remove').add_argument('name')
     for action in ('releases','branches','search'): actions.add_parser(action).add_argument('name')
-    sub.add_parser('migrate')
+    sub.add_parser('migrate'); sub.add_parser('recover',help='仅恢复有完整基线且未进入站点安装的失败操作')
     sub.add_parser('check-update',help='检查 GitHub 工具版本')
     su=sub.add_parser('self-update',help='从 GitHub 更新工具'); su.add_argument('--yes',action='store_true')
     a=p.parse_args();
@@ -646,6 +708,7 @@ def main():
                 return m.image_app(a.action,names)
             if a.action=='install': names=normalize_install_sources(root,names)
             return m.dynamic(a.action,names,a.ref,a.dirty)
+        if a.cmd=='recover': return m.recover()
         if a.cmd=='migrate':
             with m.maintenance(): m.site('migrate')
             return
