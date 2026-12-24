@@ -1,4 +1,4 @@
-# Frappe Docker Manager v0.2.12-alpha
+# Frappe Docker Manager v0.2.13-alpha
 
 中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
 
@@ -155,3 +155,11 @@ fdm list
 ## 测试与限制
 
 `python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Docker 集成测试、自动回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。GitHub 尚未发布。
+
+### v0.2.13-alpha：备份恢复安全修复
+
+- 修复公开附件后缀误匹配私有附件的问题；数据库、公开附件、私有附件及批次配置必须同批次。
+- 新备份只复制本次新增文件，生成 V2 manifest；旧清单仍可验证，最新批次缺件时拒绝恢复，不静默回退。
+- 仅使用清单登记且 SHA256 匹配的普通文件；检查 gzip、tar 可读性及危险归档路径/链接。
+- `fdm verify-backup PATH` 离线检查清单及归档；`fdm restore PATH --dry-run` 预览并检查站点、镜像和 APP 版本，不执行恢复。实际恢复另检查加密密钥。
+- 仅支持当前标准 `.sql.gz`、`.tar` 命名格式；真实 Docker 恢复及附件内容隔离仍需测试。请先在隔离测试站点验证，不要直接覆盖生产数据。

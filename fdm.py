@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-import ast, tempfile, tomllib, argparse, contextlib, getpass, json, os, re, subprocess, sys, time, pathlib, hashlib, fcntl
+import gzip, tarfile, ast, tempfile, tomllib, argparse, contextlib, getpass, json, os, re, subprocess, sys, time, pathlib, hashlib, fcntl
 P=pathlib.Path
-VERSION="0.2.12-alpha"
+VERSION="0.2.13-alpha"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -295,6 +295,53 @@ def digest(p):
         h=hashlib.sha256()
         for chunk in iter(lambda:f.read(1048576),b''): h.update(chunk)
         return h.hexdigest()
+
+BACKUP_SUFFIXES = {'database':'-database.sql.gz','public_files':'-files.tar','private_files':'-private-files.tar','site_config':'-site_config_backup.json'}
+
+def backup_batches(names, site):
+    batches={}
+    for name in names:
+        for role,suffix in sorted(BACKUP_SUFFIXES.items(),key=lambda item:-len(item[1])):
+            if name.endswith(suffix):
+                prefix=name[:-len(suffix)]
+                if re.fullmatch(r'\d{8}_\d{6}-'+re.escape(site.replace('.','_').replace('-','_')),prefix):
+                    batches.setdefault(prefix,{})[role]=name
+                break
+    return batches
+
+def select_backup(names, site):
+    batches=backup_batches(names,site)
+    if not batches: raise ValueError('未找到站点备份批次')
+    batch=max(batches); roles=batches[batch]
+    missing=set(BACKUP_SUFFIXES)-roles.keys()
+    if missing: raise ValueError('最新批次缺件: '+batch+' '+', '.join(sorted(missing)))
+    return batch,roles
+
+def verify_backup(folder):
+    folder=P(folder).resolve()
+    m=json.loads((folder/'manifest.json').read_text())
+    if m.get('schema_version',1) not in (1,2): raise ValueError('未知备份清单版本')
+    files=m['files']
+    for name,h in files.items():
+        path=folder/name
+        if P(name).name!=name or path.is_symlink() or not path.is_file() or digest(path)!=h: raise ValueError('备份校验失败: '+name)
+    batch,roles=select_backup(files,m['site'])
+    if m.get('schema_version')==2 and (m.get('backup_id')!=batch or m.get('artifacts')!={role:{'file':name,'sha256':files[name]} for role,name in roles.items()}): raise ValueError('备份批次清单不匹配')
+    if 'site_config.json' not in files: raise ValueError('缺少站点配置清单')
+    try:
+        with gzip.open(folder/roles['database'],'rb') as f:
+            if not f.read(1): raise ValueError('数据库备份为空')
+            while f.read(1048576): pass
+        for role in ('public_files','private_files'):
+            with tarfile.open(folder/roles[role],'r:') as archive:
+                for member in archive:
+                    path=P(member.name)
+                    if path.is_absolute() or '..' in path.parts or not (member.isfile() or member.isdir()): raise ValueError('不安全的附件归档成员')
+                    if member.isfile():
+                        with archive.extractfile(member) as f:
+                            while f.read(1048576): pass
+    except (OSError,EOFError,tarfile.TarError) as e: raise ValueError('备份归档损坏') from e
+    return m,batch,roles
 
 class Manager:
     def __init__(self, root):
@@ -631,22 +678,29 @@ class Manager:
         self.dc('ps')
     def backup(self):
         stamp=time.strftime('%Y%m%d-%H%M%S')+'-'+str(time.time_ns()); dest=self.root/'backups'/stamp; dest.mkdir(parents=True,mode=0o700)
-        self.site('backup','--with-files'); base='/home/frappe/frappe-bench/sites/'+self.c['site']; self.dc('cp','backend:'+base+'/private/backups/.',dest); self.dc('cp','backend:'+base+'/site_config.json',dest/'site_config.json')
+        base='/home/frappe/frappe-bench/sites/'+self.c['site']; source=base+'/private/backups/'
+        def inventory():
+            return set(self.dc('exec','-T','backend','sh','-c','if [ -d "$1" ]; then ls -1 "$1"; fi','sh',source,capture=True).splitlines())
+        before=inventory(); self.site('backup','--with-files'); after=inventory()
+        batch,roles=select_backup(after-before,self.c['site'])
+        for name in roles.values(): self.dc('cp','backend:'+source+name,dest/name)
+        self.dc('cp','backend:'+base+'/site_config.json',dest/'site_config.json')
         if self.c['mode']=='persistent': write(dest/'apps-lock.json',json.dumps(self.revisions(),indent=2))
-        files=[p for p in dest.iterdir() if p.is_file()]; write(dest/'manifest.json',json.dumps(dict(site=self.c['site'],image=self.c['image']+':'+self.c['tag'],files={p.name:digest(p) for p in files}),indent=2)); print(dest); return dest
-    def restore(self,folder):
-        folder=P(folder).resolve(); m=json.loads((folder/'manifest.json').read_text());
+        files={p.name:digest(p) for p in dest.iterdir() if p.is_file()}
+        write(dest/'manifest.json',json.dumps(dict(schema_version=2,site=self.c['site'],image=self.c['image']+':'+self.c['tag'],backup_id=batch,files=files,artifacts={role:{'file':name,'sha256':files[name]} for role,name in roles.items()}),indent=2))
+        try: verify_backup(dest)
+        except Exception:
+            (dest/'manifest.json').unlink(); raise
+        print(dest); return dest
+    def restore(self,folder,dry_run=False):
+        folder=P(folder).resolve(); m,batch,roles=verify_backup(folder)
         if m['site']!=self.c['site'] or m['image']!=self.c['image']+':'+self.c['tag']: raise ValueError('站点或镜像不匹配')
-        if self.c['mode']=='persistent' and json.loads((folder/'apps-lock.json').read_text())!=self.revisions(): raise ValueError('APP 版本不匹配')
-        for name,h in m['files'].items():
-            if P(name).name!=name or digest(folder/name)!=h: raise ValueError('备份校验失败')
-        def pick(suffix):
-            files=sorted(p for p in folder.iterdir() if p.name.endswith(suffix));
-            if not files: raise ValueError('缺少备份 '+suffix)
-            return files[-1]
-        db=pick('-database.sql.gz'); pub=pick('-files.tar'); priv=pick('-private-files.tar')
+        if self.c['mode']=='persistent' and ('apps-lock.json' not in m['files'] or json.loads((folder/'apps-lock.json').read_text())!=self.revisions()): raise ValueError('APP 版本不匹配')
+        db,pub,priv=(folder/roles[role] for role in ('database','public_files','private_files'))
+        print('恢复批次: '+batch); print(json.dumps(roles,ensure_ascii=False,indent=2))
+        if dry_run: return
         if input('输入站点名确认覆盖: ')!=self.c['site']: raise ValueError('取消')
-        current=json.loads(self.dc('exec','-T','backend','cat','sites/'+self.c['site']+'/site_config.json',capture=True)); saved=json.loads((folder/'site_config.json').read_text())
+        current=json.loads(self.dc('exec','-T','backend','cat','sites/'+self.c['site']+'/site_config.json',capture=True)); saved=json.loads((folder/roles['site_config']).read_text())
         if current.get('encryption_key')!=saved.get('encryption_key'): raise ValueError('加密密钥不匹配，禁止自动恢复')
         self.backup(); self.site('set-maintenance-mode','on'); self.dc('stop','frontend','scheduler','queue-short','queue-long','websocket')
         base='/home/frappe/frappe-bench/sites/'+self.c['site']; target=base+'/private/backups/'
@@ -664,7 +718,7 @@ def main():
     i=sub.add_parser('install'); i.add_argument('--mode',choices=['official','custom','persistent'],default='official')
     for n in ['start','stop','restart','status','backup','list','available','version']: sub.add_parser(n)
     for n in ['app-install','app-uninstall']: sub.add_parser(n).add_argument('apps',nargs='+')
-    sub.add_parser('restore').add_argument('folder'); sub.add_parser('update').add_argument('--tag',default='')
+    r=sub.add_parser('restore'); r.add_argument('folder'); r.add_argument('--dry-run',action='store_true'); sub.add_parser('verify-backup').add_argument('folder'); sub.add_parser('update').add_argument('--tag',default='')
     app=sub.add_parser('app'); actions=app.add_subparsers(dest='action',required=True)
     for action in ('install','update','uninstall','remove'):
         q=actions.add_parser(action); q.add_argument('names',nargs='*'); q.add_argument('--ref','--tag','--branch',dest='ref'); q.add_argument('--dirty',choices=['ask','abort','stash','backup'],default='ask'); q.add_argument('--all',action='store_true'); q.add_argument('--latest',action='store_true',help='安装时自动选择兼容正式标签（默认）')
@@ -678,6 +732,8 @@ def main():
     su=sub.add_parser('self-update',help='从 GitHub 更新工具'); su.add_argument('--yes',action='store_true')
     a=p.parse_args();
     if a.cmd in ('check-update','self-update'): return self_update(a.cmd=='check-update',getattr(a,'yes',False))
+    if a.cmd=='verify-backup':
+        _,batch,roles=verify_backup(a.folder); print('校验通过: '+batch); print(json.dumps(roles,ensure_ascii=False,indent=2)); return
     root=P(a.root).expanduser().resolve(); root.mkdir(parents=True,mode=0o700,exist_ok=True)
     os.umask(0o077)
     if a.cmd=='doctor': return doctor(root)
@@ -713,7 +769,7 @@ def main():
             with m.maintenance(): m.site('migrate')
             return
         if a.cmd=='backup': return m.backup()
-        if a.cmd=='restore': return m.restore(a.folder)
+        if a.cmd=='restore': return m.restore(a.folder,a.dry_run)
         if a.cmd=='update':
             if m.c['mode']=='persistent': return m.dynamic('update',[n for n,r in m.revisions().items() if not r.startswith('image:')])
             return m.update(a.tag)

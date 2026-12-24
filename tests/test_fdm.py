@@ -236,7 +236,7 @@ class ToolUpdateTests(unittest.TestCase):
             home=pathlib.Path(d); upstream=home/'upstream'; upstream.mkdir()
             def git(*args): subprocess.run(['git','-C',str(upstream),*args],check=True,stdout=subprocess.DEVNULL)
             git('init','-b','main'); git('config','user.name','test'); git('config','user.email','test@example.com')
-            (upstream/'fdm.py').write_text('VERSION="0.2.13-alpha"\n')
+            (upstream/'fdm.py').write_text('VERSION="0.2.14-alpha"\n')
             (upstream/'install.sh').write_text('printf installed > "$HOME/marker"\n')
             git('add','.'); git('commit','-m','test')
             with patch.object(fdm,'TOOL_REPO',str(upstream)),patch.dict(os.environ,{'HOME':d}):
