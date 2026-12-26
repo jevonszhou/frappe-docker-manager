@@ -240,7 +240,8 @@ def main(scenario):
         try:
             exercise(m,scenario)
         finally:
-            if m.env.exists():
+            if m.env.exists() and m.state.exists():
+                m=Manager(root)
                 try: m.dc('down','-v','-t','2')
                 except subprocess.CalledProcessError: print('Cleanup failed for',m.c['project'])
                 names=subprocess.check_output(['docker','volume','ls','-q'],text=True).splitlines()

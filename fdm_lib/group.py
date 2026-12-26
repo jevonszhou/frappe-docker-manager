@@ -24,12 +24,16 @@ def flag_state(m,name):
     return {key:int(cfg.get(key,0)) for key in ('maintenance_mode','pause_scheduler','mute_emails')}
 
 
-def pause(m,names):
+def pause(m,names,resume=False):
     each(m,names,lambda _:m.patch_site(maintenance_mode=1,pause_scheduler=1))
     # Close request and scheduler intake before waiting for actual queue workers.
     m.dc('stop','-t','15','scheduler','frontend','websocket')
     from .sites import DRAIN
-    for name in names: m.exec('env/bin/python','-c',DRAIN,name)
+    # A completed migration can enqueue post-migrate work. Do not start
+    # consumers on a partially migrated Bench or discard these jobs.
+    if resume and m.dc('ps','--status','running','-q','queue-short','queue-long',capture=True).strip():
+        raise ValueError('迁移续跑前须核对后台任务并停止队列服务')
+    for name in names: m.exec('env/bin/python','-c',DRAIN,name,'active' if resume else 'all')
     m.dc('stop','-t','180','queue-short','queue-long')
     output=m.dc('ps','--all','--format','json',*WORKERS,capture=True)
     rows=json.loads(output) if output.lstrip().startswith('[') else [json.loads(x) for x in output.splitlines() if x]
@@ -87,7 +91,7 @@ def upgrade(m,a):
         if m.core_layout()!=plan['old'] or m.revisions()!=plan['revisions']: raise ValueError('升级基线变化')
     m.operation_record(rec,status='in_progress',phase='drain')
     try:
-        pause(m,names)
+        pause(m,names,a.ops=='resume')
         if a.ops=='upgrade':
             rec['checkpoints']=each(m,names,lambda _:str(m.backup('checkpoint')))
             m.operation_record(rec,phase='snapshot')

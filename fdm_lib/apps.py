@@ -237,11 +237,28 @@ try:
         sqlite_search.get_search_classes = remaining_indexes
         try:
             remove_app(app_name='erpnext', yes=True)
-            # Direct installer calls do not run the Bench command's transaction epilogue.
-            frappe.db.commit()
-            frappe.clear_cache()
+
         finally:
             sqlite_search.get_search_classes = original
+finally:
+    frappe.destroy()
+"""
+
+
+REFRESH_INSTALLED="""import os,sys
+os.chdir('sites')
+import frappe
+try:
+    frappe.init(site=sys.argv[1])
+    frappe.connect()
+    from frappe.defaults import _clear_cache
+    _clear_cache("__global")
+    actual=frappe.get_installed_apps()
+    if 'erpnext' in actual or 'frappe' not in actual:
+        raise RuntimeError("ERPNext uninstall did not update installed_apps")
+    frappe.get_single("Installed Applications").update_versions()
+    frappe.db.commit()
+    frappe.clear_cache()
 finally:
     frappe.destroy()
 """
@@ -251,7 +268,10 @@ class AppManager:
     def uninstall_site_app(self,n):
         if n=='erpnext' and self.c.get('image')=='frappe/erpnext' and self.c.get('tag') in ('v16.64.0','v16.64.1'):
             self.exec('env/bin/python','-c',REMOVE_ERPNEXT,self.c['site'])
-            if n in self.installed_apps(): raise ValueError('ERPNext 未卸载，请检查站点依赖')
+            if n in self.installed_apps():
+                # The list-apps view can lag the authoritative installed_apps list.
+                self.exec('env/bin/python','-c',REFRESH_INSTALLED,self.c['site'])
+                if n in self.installed_apps(): raise ValueError('ERPNext 未卸载，请检查站点依赖')
         else:
             self.site('uninstall-app',n,'--yes')
 

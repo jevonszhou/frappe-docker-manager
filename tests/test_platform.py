@@ -126,6 +126,12 @@ class Platform(unittest.TestCase):
             group.each(m,['a.test','b.test'],lambda n: (_ for _ in ()).throw(RuntimeError()) if n=='b.test' else n)
         self.assertEqual(m.c['site'],'a.test')
 
+    def test_resume_requires_stopped_workers(self):
+        m=Mock(c={'site':'a.test'})
+        m.dc.return_value='running'
+        with self.assertRaises(ValueError): group.pause(m,['a.test'],True)
+        m.exec.assert_not_called()
+
     def test_resume_skips_done(self):
         m=Mock(primary_site='a.test')
         names=['a.test','b.test']

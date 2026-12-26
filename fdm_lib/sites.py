@@ -59,6 +59,7 @@ def pending():
     for worker in Worker.all(connection=conn):
         job=worker.get_current_job()
         if job and job.kwargs.get('site') in (None,sys.argv[1]): return True
+    if sys.argv[2:] == ['active']: return False
     for q in Queue.all(connection=conn):
         if len(q)>500: raise RuntimeError('queue backlog exceeds inspection limit')
         for job in q.jobs:
