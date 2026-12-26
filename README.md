@@ -1,6 +1,29 @@
-# Frappe Docker Manager v0.4.0-beta
+# Frappe Docker Manager v1.0.0
 
-中文 Frappe Docker 管理 CLI，MIT 许可证。Beta 测试版，不建议直接用于生产。支持单站点和多站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+中文 Frappe Docker 管理 CLI，MIT 许可证。发布范围、上线核查和故障恢复步骤见 [运维与验收手册](docs/OPERATIONS.md)。下文按版本保留旧版使用记录，发生冲突以本节和运维手册为准。
+
+## 安装与升级
+
+在 Linux x86_64 主机安装 Docker Engine、Compose v2、Git、Python 3.11–3.13。解压完整源码包并进入目录。
+
+```sh
+sh install.sh
+export PATH="$HOME/.local/bin:$PATH"
+fdm --version
+# 全新部署执行
+fdm install --mode persistent
+```
+
+已有部署只更新工具，不要再执行 install。先备份部署目录和卷，再执行以下检查。新部署锁定 frappe_docker 提交 2555cfab0968e35a770920191ec22b893312d19e，已有部署保留原 Compose 仓库。更早的 CLI 如果无法识别 beta 版本，可直接使用本包的安装脚本。
+
+```sh
+fdm config migrate --dry-run
+fdm doctor
+fdm site list
+fdm readiness --max-age-hours 24
+```
+
+readiness 只读检查全部站点。没有近期普通完整备份时，请为各站点执行 `fdm --site NAME backup` 后重试。不要为通过检查而直接开启处于维护状态的站点。升级及恢复仍需要维护窗口。集中验证项目和限制见运维手册，正式部署前需在本机副本验证业务及外部接口。
 
 ## v0.4.0-beta 发布验证
 
@@ -576,7 +599,7 @@ v0.2.12 的安装恢复规则仍适用，更新恢复范围见上文。旧版失
 
 ## 测试与限制
 
-`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Frappe 站点集成测试、完整环境回滚、多站点实机演练、跨服务器实机恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。开发版本提交至 GitHub main，正式生产版尚未发布。
+`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。跨物理服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时仍需专项验证。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。请按已验收的提交部署。
 
 ### v0.2.13-alpha：备份恢复安全修复
 
@@ -584,7 +607,7 @@ v0.2.12 的安装恢复规则仍适用，更新恢复范围见上文。旧版失
 - v0.2.13-alpha 只复制本次新增文件并生成 V2 manifest；旧清单仍可验证，最新批次缺件时拒绝恢复，不静默回退。
 - 仅使用清单登记且 SHA256 匹配的普通文件；检查 gzip、tar 可读性及危险归档路径/链接。
 - `fdm verify-backup PATH` 离线检查清单及归档；`fdm restore PATH --dry-run` 预览并检查站点、镜像和 APP 版本，不执行恢复。自 v0.2.14-alpha 起预检也检查加密密钥。
-- 仅支持当前标准 `.sql.gz`、`.tar` 命名格式；真实 Docker 恢复及附件内容隔离仍需测试。请先在隔离测试站点验证，不要直接覆盖生产数据。
+- 仅支持当前标准 `.sql.gz`、`.tar` 命名格式；恢复后务必复核附件内容。请先在隔离测试站点验证，不要直接覆盖生产数据。
 
 ## 生产版验收计划
 

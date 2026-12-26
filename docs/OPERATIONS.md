@@ -29,12 +29,13 @@
 
 ## 复现验证
 
-仅在临时 Linux Docker 主机执行。两个真实环境场景在同一主机上需串行执行，不能占用端口 18081。
+仅在临时 Linux Docker 主机执行。三个真实环境场景在同一主机上需串行执行，不能占用端口 18081。
 
 ```sh
 python3 -m pip install packaging
 python3 -m unittest discover -s tests -v
 python3 -m unittest discover -s tests -p compose_smoke.py -v
+python3 -u tests/live.py sites
 python3 -u tests/live.py restore
 python3 -u tests/live.py upgrade
 ```

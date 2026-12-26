@@ -100,7 +100,7 @@ class BackupTests(unittest.TestCase):
         for phase in ('copy','restore','migrate'):
             m=self.manager()
             def simulate(*args,**kwargs):
-                if args[0]==phase or (phase=='copy' and args[0]=='cp'): raise RuntimeError('never-log-this')
+                if args[0]==phase or (phase=='copy' and 'stdin' in kwargs): raise RuntimeError('never-log-this')
                 return 'frontend backend'
             m.dc.side_effect=m.site.side_effect=simulate
             with patch('builtins.input',return_value='frappe.local'),self.assertRaises(RuntimeError): m.restore(self.root)

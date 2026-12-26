@@ -98,7 +98,7 @@ from fdm_lib.deployment import (
 
 from fdm_lib.sites import site_parser, site_name
 
-VERSION="0.4.0-beta"
+VERSION="1.0.0"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 

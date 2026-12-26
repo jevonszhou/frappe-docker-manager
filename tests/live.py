@@ -1,4 +1,5 @@
 """Opt-in integration suite. Only uses a newly generated disposable project."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -68,6 +69,27 @@ def exercise(m,scenario):
     m=Manager(m.root)
     ready(m)
     print('Upstream',subprocess.check_output(['git','-C',m.repo,'rev-parse','HEAD'],text=True))
+    if scenario=='sites':
+        with patch('fdm_lib.sites.secret',return_value=secrets.token_hex(20)):
+            m.manage_sites(argparse.Namespace(action='create',target=COPY,dry_run=False))
+        m.scope(COPY,m.site_names())
+        with patch('builtins.input',return_value='install '+COPY+' erpnext'):
+            m.scoped_app('install',['erpnext'])
+        check('erpnext' in m.installed_apps(),'ERPNext missing')
+        m.scope(SITE,m.site_names())
+        check('erpnext' not in m.installed_apps(),'installation leaked')
+        ready(m)
+        m.scope(COPY,m.site_names())
+        with patch('builtins.input',return_value='uninstall '+COPY+' erpnext'):
+            m.scoped_app('uninstall',['erpnext'])
+        check('erpnext' not in m.installed_apps(),'uninstall failed')
+        m=Manager(m.root)
+        with patch('builtins.input',return_value='DROP '+COPY):
+            m.manage_sites(argparse.Namespace(action='delete',target=COPY,dry_run=False))
+        check(m.site_names()==[SITE],'wrong site deleted')
+        m=Manager(m.root)
+        ready(m)
+        return
     m.site('install-app','erpnext')
     seed(m)
     verify(m)
@@ -137,5 +159,5 @@ def main(scenario):
 
 
 if __name__=='__main__':
-    if sys.argv[1:] not in (['upgrade'],['restore']): sys.exit('select upgrade or restore')
+    if sys.argv[1:] not in (['upgrade'],['restore'],['sites']): sys.exit('select upgrade, restore or sites')
     main(sys.argv[1])

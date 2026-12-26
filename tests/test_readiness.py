@@ -1,4 +1,5 @@
 import json
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -60,6 +61,21 @@ class Readiness(unittest.TestCase):
             self.assertEqual(readiness(self.m),0)
             self.m.site_config.side_effect=lambda n:dict(db_name=n,pause_scheduler=1)
             self.assertEqual(readiness(self.m),1)
+
+    @patch('time.sleep')
+    def test_pull_retries_only_failed_commands(self,sleep):
+        failed=subprocess.CalledProcessError(1,['docker','pull'])
+        runner=Mock(side_effect=[failed,None])
+        fdm.base.pull_image('image',runner)
+        self.assertEqual(runner.call_count,2)
+        runner=Mock(side_effect=failed)
+        with self.assertRaises(subprocess.CalledProcessError):
+            fdm.base.pull_image('image',runner)
+        self.assertEqual(runner.call_count,4)
+        runner=Mock(side_effect=subprocess.TimeoutExpired('docker',1))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            fdm.base.pull_image('image',runner)
+        self.assertEqual(runner.call_count,1)
 
     def test_order(self):
         versions=['1.0.0-alpha','1.0.0-beta','1.0.0-rc','1.0.0']
