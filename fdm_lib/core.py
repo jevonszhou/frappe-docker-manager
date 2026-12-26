@@ -123,7 +123,10 @@ class CoreManager:
     def core_layout(self):
         if self.c['mode']!='persistent' or self.c['image']!='frappe/erpnext':
             raise ValueError('核心管理需要基于 frappe/erpnext 的持久化部署')
-        self.app_site()
+        if getattr(self,'group_sites',None):
+            if self.site_names()!=self.group_sites: raise ValueError('站点集合已变化')
+            self.independent(self.group_sites)
+        else: self.app_site()
         container=self.dc('ps','-q','backend',capture=True).strip()
         if not re.fullmatch('[0-9a-f]{12,64}',container):
             raise ValueError('需要唯一运行中的 backend')
@@ -159,6 +162,8 @@ class CoreManager:
         if self.health(('backend','redis-cache','redis-queue','db')):
             raise ValueError('基础服务未就绪')
         installed=self.installed_apps()
+        if getattr(self,'group_sites',None):
+            installed=sorted(set().union(*self.group_apps.values()))
         revisions=self.revisions()
         if not set(installed)<=revisions.keys() or 'frappe' not in installed:
             raise ValueError('站点已安装 APP 与源码不一致')
@@ -223,8 +228,13 @@ class CoreManager:
         if plan['extras']:
             helptext=stage('bench','setup','requirements','--help',capture=True)
             for app in plan['extras']:
+                if app==plan.get('stage_app'):
+                    stage('git','-C','apps/'+app,'fetch',plan['remote'],plan['ref'])
+                    if stage('git','-C','apps/'+app,'rev-parse','FETCH_HEAD^{commit}',capture=True).strip()!=plan['pin']:
+                        raise ValueError('目标 APP 提交漂移')
+                    stage('git','-C','apps/'+app,'checkout','--detach',plan['pin'])
                 stage('bench',*requirements_args(helptext,app))
-                if stage('git','-C','apps/'+app,'rev-parse','HEAD',capture=True).strip()!=plan['revisions'][app]:
+                if stage('git','-C','apps/'+app,'rev-parse','HEAD',capture=True).strip()!=plan.get('expected_revisions',plan['revisions'])[app]:
                     raise ValueError('第三方 APP 提交不匹配: '+app)
         stage('uv','pip','check','--python',BENCH+'/env/bin/python')
         # Official images already ship matching compiled assets. Keep them
@@ -283,11 +293,41 @@ class CoreManager:
         self.start_core(source['plan']['old'])
         if self.revisions()!=source['plan']['revisions']: raise ValueError('旧 Bench 源码漂移')
 
-    def core_upgrade(self,tag,preview=False):
-        plan=self.core_plan(tag,preview)
+    def stage_app(self,app,tag,apply):
+        from .base import valid
+        valid(app,r'[a-z][a-z0-9_]*')
+        valid(tag,r'v?\d+\.\d+\.\d+')
+        if app in ('frappe','erpnext'): raise ValueError('核心 APP 请使用 core upgrade')
+        old=self.core_layout()
+        revisions=self.revisions()
+        installed=self.installed_apps()
+        if app not in installed or set(revisions)!=set(old['versions']): raise ValueError('核对已安装 APP')
+        extras=sorted(set(revisions)-{'frappe','erpnext'})
+        for name in extras:
+            if not re.fullmatch('[0-9a-f]{40}',revisions[name]) or self.app_git(name,'status','--porcelain'):
+                raise ValueError('要求第三方 APP 具有干净的 Git 工作区')
+        remote=next((r for r in ('upstream','origin') if r in self.app_git(app,'remote').split()),None)
+        if not remote or release_number(tag)<=release_number(old['versions'][app]): raise ValueError('请指定更高的正式版本及有效远程仓库')
+        ref='refs/tags/'+tag
+        plans={app:(remote,ref)}
+        order,_,pins=self.dependency_plan([app],list(revisions),set(installed),{},tag,'update',plans,preview=True)
+        if set(order)-set(installed) or set(pins)!={app}: raise ValueError('请先安装并验证缺少的依赖')
+        info=json.loads(run('docker','image','inspect',old['image'],capture=True))[0]
+        image=next((r for r in info['RepoDigests'] if r.startswith(self.c['image']+'@sha256:')),None)
+        if not image: raise ValueError('镜像缺少摘要')
+        target=dict(old['versions'])
+        target[app]=tag.lstrip('v')
+        plan=dict(old=old,target=target,tag=self.c['tag'],cli=old['cli'],image=image,image_id=old['image'],
+                  extras=extras,installed=installed,revisions=revisions,stage_app=app,ref=ref,remote=remote,
+                  pin=pins[app],expected_revisions={**revisions,app:pins[app]})
+        if apply: self.core_upgrade(self.c['tag'],app_plan=plan)
+        return dict(app=app,versions=target,commit=pins[app],applied=apply)
+
+    def core_upgrade(self,tag,preview=False,app_plan=None):
+        plan=app_plan or self.core_plan(tag,preview)
         if preview: return
         phrase='UPGRADE '+self.c['site']+' '+tag
-        if input('输入 '+phrase+' 确认切换并迁移: ')!=phrase: raise ValueError('已取消')
+        if not app_plan and input('输入 '+phrase+' 确认切换并迁移: ')!=phrase: raise ValueError('已取消')
         record=dict(action='core_upgrade',plan=plan,site=self.c['site'],site_changed=False)
         # Build in isolation. A failed build leaves both the running site and its history intact.
         record['id']=str(time.time_ns())
@@ -337,7 +377,7 @@ class CoreManager:
         revisions=self.revisions()
         if set(revisions)!=set(plan['revisions']): raise ValueError('源码清单已变化')
         for n in plan['extras']:
-            if revisions.get(n)!=plan['revisions'][n] or self.app_git(n,'status','--porcelain'):
+            if revisions.get(n)!=plan.get('expected_revisions',plan['revisions'])[n] or self.app_git(n,'status','--porcelain'):
                 raise ValueError('第三方 APP 已变化: '+n)
         folder=resolve_backup(backup_root(self),Path(source['backup']).name)
         m,_,roles=verify_backup(folder)

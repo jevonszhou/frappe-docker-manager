@@ -57,7 +57,7 @@ def verify(m):
 
 
 def exercise(m,scenario):
-    if scenario=='upgrade': pull_image('frappe/erpnext:'+NEW)
+    if scenario in ('upgrade','group'): pull_image('frappe/erpnext:'+NEW)
     project='fdmtest'+secrets.token_hex(5)
     answers=iter([SITE,project,'18081','root','version-16','none',OLD])
     passwords=[secrets.token_hex(18) for _ in range(2)]
@@ -69,6 +69,34 @@ def exercise(m,scenario):
     m=Manager(m.root)
     ready(m)
     print('Upstream',subprocess.check_output(['git','-C',m.repo,'rev-parse','HEAD'],text=True))
+    if scenario=='group':
+        from fdm_lib.group import upgrade
+        with patch('fdm_lib.sites.secret',return_value=secrets.token_hex(20)):
+            m.manage_sites(argparse.Namespace(action='create',target=COPY,dry_run=False))
+        m.domains('enable',False)
+        m.scope(COPY,m.site_names())
+        m.patch_site(pause_scheduler=1,mute_emails=1)
+        m.scope(SITE,m.site_names())
+        seed(m)
+        args=argparse.Namespace(ops='upgrade',tag=NEW,apply=False)
+        upgrade(m,args)
+        args.apply=True
+        previous=m.site
+        def inject(*args,**kw):
+            if args[0]=='migrate' and m.c['site']==COPY: raise ValueError('injected')
+            return previous(*args,**kw)
+        with patch.object(m,'site',side_effect=inject):
+            try: upgrade(m,args)
+            except ValueError as error:
+                if str(error)!='injected': raise
+            else: raise RuntimeError('expected interrupted migration')
+        record=json.loads((m.root/'operation.json').read_text())
+        check(record['done']==[SITE],'missing migration checkpoint')
+        m=Manager(m.root)
+        upgrade(m,argparse.Namespace(ops='resume',id=record['id'],apply=True))
+        verify(m)
+        check(m.site_config(COPY)['pause_scheduler']==1,'scheduler resumed')
+        return
     if scenario=='sites':
         with patch('fdm_lib.sites.secret',return_value=secrets.token_hex(20)):
             m.manage_sites(argparse.Namespace(action='create',target=COPY,dry_run=False))
@@ -93,6 +121,32 @@ def exercise(m,scenario):
     m.site('install-app','erpnext')
     seed(m)
     verify(m)
+    if scenario=='vault':
+        from fdm_lib.vault import vault
+        parent=m.root.parent
+        password=parent/'key'
+        password.write_text(secrets.token_hex(30))
+        password.chmod(0o600)
+        os.environ.update(RESTIC_REPOSITORY=str(parent/'vault'),RESTIC_PASSWORD_FILE=str(password))
+        subprocess.run(['restic','init'],check=True)
+        key=vault(m,argparse.Namespace(ops='snapshot',apply=True))['snapshot']
+        verify(m)
+        vault(m,argparse.Namespace(ops='drill',snapshot=key,destination=parent/'check'))
+        dest=parent/'clone'
+        args=argparse.Namespace(ops='clone',snapshot=key,destination=dest,project=project+'clone',port=18082,apply=True)
+        vault(m,args)
+        clone=Manager(dest)
+        try:
+            clone.dc('up','-d')
+            for _ in range(45):
+                if not clone.health(('backend','db','redis-cache','redis-queue')): break
+                time.sleep(2)
+            for area in ('public','private'):
+                check(clone.exec('cat',f'sites/{SITE}/{area}/files/fdm.txt',capture=True).strip()==area,'clone files')
+            check('before' in clone.site('execute','frappe.db.get_default','--args','["fdm_probe"]',capture=True),'clone database')
+        finally:
+            clone.dc('down','-t','15')
+        return
     if scenario=='upgrade':
         m.core_upgrade(NEW,True)
         for cycle in range(2):
@@ -174,5 +228,5 @@ def main(scenario):
 
 
 if __name__=='__main__':
-    if sys.argv[1:] not in (['upgrade'],['restore'],['sites']): sys.exit('select upgrade, restore or sites')
+    if sys.argv[1:] not in (['upgrade'],['restore'],['sites'],['group'],['vault']): sys.exit('select upgrade, restore or sites')
     main(sys.argv[1])

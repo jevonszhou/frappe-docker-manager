@@ -1,4 +1,6 @@
 import getpass
+import tempfile
+import os
 import re
 import subprocess
 import hashlib
@@ -8,7 +10,9 @@ SERVICES = ('backend','frontend','scheduler','queue-short','queue-long','websock
 
 def run(*args, capture=False, cwd=None, stdin=None):
     stream={'stdin':stdin} if hasattr(stdin,'fileno') else {'input':stdin}
-    return subprocess.run(list(map(str,args)),check=True,**stream,cwd=cwd,timeout=COMMAND_TIMEOUT,text=True,stdout=subprocess.PIPE if capture else None).stdout
+    import sys
+    output=subprocess.PIPE if capture else (sys.stderr if getattr(sys.stderr,'fileno',None) and sys.stdout is sys.stderr else None)
+    return subprocess.run(list(map(str,args)),check=True,**stream,cwd=cwd,timeout=COMMAND_TIMEOUT,text=True,stdout=output).stdout
 
 def ask(label, default): return input(f'{label} [{default}]: ').strip() or default
 
@@ -22,7 +26,16 @@ def secret(label):
     return a
 
 def write(path, data):
-    tmp=path.with_suffix('.tmp'); tmp.write_text(data); tmp.chmod(0o600); tmp.replace(path)
+    if path.is_symlink(): raise ValueError('拒绝写入符号链接')
+    fd,name=tempfile.mkstemp(dir=path.parent,prefix='.fdm-')
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name,path)
+    finally:
+        if os.path.exists(name): os.unlink(name)
 
 def digest(p):
     with p.open('rb') as f:

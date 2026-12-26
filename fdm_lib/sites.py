@@ -48,6 +48,29 @@ os.replace(tmp.name,path)
 """
 
 
+DRAIN="""import os,sys,time
+os.chdir('sites')
+import frappe
+from frappe.utils.background_jobs import get_redis_conn
+from rq import Worker,Queue
+frappe.init(site=sys.argv[1])
+conn=get_redis_conn()
+def pending():
+    for worker in Worker.all(connection=conn):
+        job=worker.get_current_job()
+        if job and job.kwargs.get('site') in (None,sys.argv[1]): return True
+    for q in Queue.all(connection=conn):
+        if len(q)>500: raise RuntimeError('queue backlog exceeds inspection limit')
+        for job in q.jobs:
+            if job.kwargs.get('site') in (None,sys.argv[1]): return True
+    return False
+for _ in range(60):
+    if not pending(): break
+    time.sleep(2)
+else: raise RuntimeError('site jobs not drained')
+"""
+
+
 class Sites:
     multi=False
 
@@ -101,6 +124,7 @@ class Sites:
         self.operation_record(record,status='in_progress',phase='site_pause',before=before)
         try:
             self.patch_site(maintenance_mode=1,pause_scheduler=1)
+            self.exec('env/bin/python','-c',DRAIN,name)
             checkpoint=self.backup('checkpoint')
             self.operation_record(record,phase='site_write',checkpoint=str(checkpoint))
             yield

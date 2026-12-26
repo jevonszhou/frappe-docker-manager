@@ -100,6 +100,11 @@ def service_issues(output, required):
 def audit(root, event):
     # Only callers' fixed command names and status fields. Never store argv or output.
     path=root/'events.jsonl'
+    if path.is_symlink(): raise ValueError('日志路径异常')
+    if path.exists() and path.stat().st_size>=8*1024*1024:
+        for i in range(4,0,-1):
+            source=path if i==1 else root/('events.jsonl.'+str(i-1))
+            if source.exists(): source.replace(root/('events.jsonl.'+str(i)))
     with path.open('a',encoding='utf-8') as log:
         log.write(json.dumps(dict(event,time=time.time(),pid=os.getpid()))+'\n')
 

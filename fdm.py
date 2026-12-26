@@ -99,7 +99,7 @@ from fdm_lib.deployment import (
 
 from fdm_lib.sites import site_parser, site_name
 
-VERSION="1.0.1"
+VERSION="2.0.0"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -118,7 +118,7 @@ def tool_version_key(value):
 def tool_git(*args, capture=False):
     return subprocess.run(['git',*map(str,args)],check=True,text=True,stdout=subprocess.PIPE if capture else None,timeout=180,env={**os.environ,'GIT_TERMINAL_PROMPT':'0'}).stdout
 
-def self_update(check=False, yes=False):
+def self_update(check=False, yes=False, channel="main"):
     # Dedicated checkout; never touch the deployment repository or data volumes.
     cache=P.home()/'.local/share/fdm'; cache.mkdir(parents=True,exist_ok=True,mode=0o700)
     repo=cache/'source'
@@ -132,11 +132,18 @@ def self_update(check=False, yes=False):
         if tool_git('-C',repo,'remote','get-url','origin',capture=True).strip()!=TOOL_REPO: raise ValueError('工具仓库 origin 不匹配')
         if tool_git('-C',repo,'status','--porcelain',capture=True).strip(): raise ValueError('工具源码存在本地修改，请人工处理')
         if tool_git('-C',repo,'branch','--show-current',capture=True).strip()!='main': raise ValueError('工具源码不在 main 分支')
-        tool_git('-C',repo,'fetch','origin','main')
-        commit=tool_git('-C',repo,'rev-parse','FETCH_HEAD',capture=True).strip()
+        ref='main'
+        if channel=='stable':
+            tags=tool_git('-C',repo,'ls-remote','--tags','--refs','origin',capture=True)
+            stable=[line.split()[1][10:] for line in tags.splitlines() if re.fullmatch(r'refs/tags/v\d+\.\d+\.\d+',line.split()[1])]
+            if not stable: raise ValueError('未找到正式版本标签')
+            ref='refs/tags/'+max(stable,key=lambda t:tool_version_key(t[1:]))
+        tool_git('-C',repo,'fetch','origin',ref)
+        commit=tool_git('-C',repo,'rev-parse','FETCH_HEAD^{commit}',capture=True).strip()
         source=tool_git('-C',repo,'show',commit+':fdm.py',capture=True)
         remote=tool_version(source)
-        print(f'当前版本：{VERSION}；GitHub main：{remote}；Commit：{commit}')
+        if channel=='stable' and ref!='refs/tags/v'+remote: raise ValueError('标签与源码版本不符')
+        print(f'当前版本：{VERSION}；GitHub {ref}：{remote}；Commit：{commit}')
         if tool_version_key(remote)<=tool_version_key(VERSION):
             print('没有更高版本；不覆盖当前工具。'); return
         if check: print('发现更新，可执行 fdm self-update'); return
@@ -252,19 +259,23 @@ def main():
     recovery=sub.add_parser('recover',help='恢复满足安全检查的安装或更新服务')
     recovery.add_argument('--dry-run',action='store_true')
     recovery.add_argument('--resolve',metavar='ID',help='人工修复后核实并标记完成')
-    sub.add_parser('check-update',help='检查 GitHub 工具版本')
+    check=sub.add_parser('check-update',help='检查 GitHub 工具版本')
     su=sub.add_parser('self-update',help='从 GitHub 更新工具'); su.add_argument('--yes',action='store_true')
+    for parser in (check,su): parser.add_argument('--channel',choices=('stable','main'),default='stable')
+    from fdm_lib.operations import configure, execute
+    configure(sub)
     a=p.parse_args()
     a.site_app=a.cmd in ('app-install','app-uninstall') or (a.cmd=='app' and a.action in ('install','uninstall'))
     if a.site and not (a.site_app or a.cmd in ('backup','restore','list','migrate','recover') or
                        (a.cmd=='site' and a.action in ('clone','export'))):
         p.error('此操作不能指定 --site')
     base.COMMAND_TIMEOUT=a.command_timeout
-    if a.cmd in ('check-update','self-update'): return self_update(a.cmd=='check-update',getattr(a,'yes',False))
+    if a.cmd in ('check-update','self-update'): return self_update(a.cmd=='check-update',getattr(a,'yes',False),a.channel)
     if a.cmd=='verify-backup':
         _,batch,roles=verify_backup(a.folder); print('校验通过: '+batch); print(json.dumps(roles,ensure_ascii=False,indent=2)); return
     root=P(a.root).expanduser().resolve(); root.mkdir(parents=True,mode=0o700,exist_ok=True)
     os.umask(0o077)
+    if hasattr(a,'ops'): return execute(Manager,root,a)
     if a.cmd=='history':
         if a.show or a.operations or a.app or a.status: return operation_history(root,a)
         return history(root,a.limit)

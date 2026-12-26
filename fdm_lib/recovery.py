@@ -315,7 +315,15 @@ class RecoveryManager:
         if record.get('site')!=self.c['site']: raise ValueError('操作站点不符')
         if resolve:
             if resolve!=record.get('id') or not recovery_required(record): raise ValueError('待核查编号不匹配')
-            self.app_site()
+            if record['action']=='group_upgrade':
+                names=self.site_names()
+                if record['names']!=names: raise ValueError('站点集合发生变化')
+                self.independent(names)
+                from .group import each, flag_state
+                if (each(self,names,lambda _:self.installed_apps())!=record['apps'] or
+                        each(self,names,lambda name:flag_state(self,name))!=record['flags']):
+                    raise ValueError('请核实各站点应用和维护状态')
+            else: self.app_site()
             if self.health(SERVICES): raise ValueError('仍有服务异常')
             config=json.loads(self.exec('cat','sites/'+self.c['site']+'/site_config.json',capture=True))
             if config.get('maintenance_mode',0) not in (0,'0'): raise ValueError('站点仍在维护中')
