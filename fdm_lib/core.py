@@ -1,5 +1,6 @@
 """Stage immutable image upgrades in fresh Docker volumes. Never remove the old pair."""
 import json
+from .base import pull_image
 import re
 import subprocess
 import time
@@ -166,7 +167,7 @@ class CoreManager:
             if n in extras and (rev.startswith('image:') or not re.fullmatch('[a-z][a-z0-9_]*',n)):
                 raise ValueError('第三方 APP 缺少可核对的 Git 提交: '+n)
         ref=self.c['image']+':'+tag
-        if not preview: run('docker','pull',ref)
+        if not preview: pull_image(ref,run)
         try:
             info=json.loads(run('docker','image','inspect',ref,capture=True))[0]
         except subprocess.CalledProcessError as exc:

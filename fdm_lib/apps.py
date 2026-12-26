@@ -423,7 +423,7 @@ class AppManager:
                     overlap=set(names)&set(self.local_metadata(other))
                     if overlap: raise ValueError(f'{other} 依赖 {sorted(overlap)}，禁止移除')
         if action in ('remove','uninstall'): self.confirm_app_removal(names)
-        if action=='update' or (action=='install' and any(n in available and n not in installed for n in names)):
+        if action=='update' or (action=='install' and any(n in available and n not in installed and n not in ('frappe','erpnext') for n in names)):
             helptext=self.bench('setup','requirements','--help',capture=True)
             requirements_args(helptext, next(iter(plans),names[0]))
         if action in ('install','update') and any(n not in available for n in names):

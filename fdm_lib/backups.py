@@ -431,8 +431,8 @@ class BackupManager:
         if self.multi:
             if m.get('schema_version')!=3: raise ValueError('多站点恢复需要 V3 完整备份')
             self.independent(self.site_names())
-            check_site_archives(folder,m,roles)
         else: self.app_site()
+        if m.get('schema_version')==3: check_site_archives(folder,m,roles)
         self.check_restore_keys(folder,roles)
         if dry_run:
             print('恢复预检通过，未执行写入。')
@@ -456,10 +456,15 @@ class BackupManager:
     def restore_payload(self,record,folder,m,roles):
         db,pub,priv=(folder/roles[role] for role in ('database','public_files','private_files'))
         target='/home/frappe/frappe-bench/sites/'+self.c['site']+'/private/backups/'
-        if self.multi: self.exec("mkdir","-p",target)
+        target+='fdm-'+os.urandom(12).hex()+'/'
+        self.dc('exec','-T','backend','mkdir','-p','-m','700',target)
         for p in (db,pub,priv):
             if digest(p)!=m['files'][p.name]: raise ValueError('预检后备份发生变化')
-            self.dc('cp',p,'backend:'+target+p.name)
+            # Stream into a private directory as the Bench user. Compose cp creates
+            # root-owned files and a 0600 dump then fails at sha256sum / restore.
+            with p.open('rb') as stream:
+                self.dc('exec','-T','backend','sh','-ec','umask 077; set -C; cat > "$1"',
+                        'sh',target+p.name,stdin=stream)
             if m.get('schema_version')==3:
                 copied=self.exec('sha256sum','--',target+p.name,capture=True).split()
                 if not copied or copied[0]!=m['files'][p.name]:
@@ -469,3 +474,5 @@ class BackupManager:
         self.operation_record(record,phase='migrate',migration_started=True)
         self.site('migrate')
         self.operation_record(record,phase='migrated',migration_completed=True)
+        self.dc('exec','-T','backend','rm','--',*(target+p.name for p in (db,pub,priv)))
+        self.dc('exec','-T','backend','rmdir',target)

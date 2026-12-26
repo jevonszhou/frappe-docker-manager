@@ -12,6 +12,7 @@ import time
 from pathlib import Path as P
 from fdm_lib import base
 from fdm_lib.config import migrate
+from fdm_lib.readiness import readiness
 from fdm_lib.core import core_parser
 from fdm_lib.base import (
     COMMAND_TIMEOUT,
@@ -215,6 +216,7 @@ def main():
     hist.add_argument('--show',metavar='ID')
     hist.add_argument('--app')
     hist.add_argument('--status')
+    sub.add_parser('readiness',help='逐站检查上线条件').add_argument('--max-age-hours',type=int,default=24)
     sub.add_parser('doctor').add_argument('--lock-only',action='store_true')
     sub.add_parser('acknowledge',help='确认已人工核查中断的操作').add_argument('id')
     i=sub.add_parser('install'); i.add_argument('--mode',choices=['official','custom','persistent'],default='official')
@@ -262,6 +264,12 @@ def main():
     if a.cmd=='history':
         if a.show or a.operations or a.app or a.status: return operation_history(root,a)
         return history(root,a.limit)
+    if a.cmd=='readiness':
+        if not 1<=a.max_age_hours<=8760: p.error('备份时限必须为 1 到 8760 小时')
+        with operation_lock(root,a.lock_timeout,shared=True):
+            m=Manager(root)
+            if not m.c: raise ValueError('尚未初始化')
+            return readiness(m,a.max_age_hours)
     if a.cmd=='doctor': return doctor(root,a.lock_only)
     if getattr(a,'dry_run',False):
         with operation_lock(root,a.lock_timeout,shared=True):

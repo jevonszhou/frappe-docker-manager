@@ -7,7 +7,8 @@ COMMAND_TIMEOUT = 3600
 SERVICES = ('backend','frontend','scheduler','queue-short','queue-long','websocket','db','redis-cache','redis-queue')
 
 def run(*args, capture=False, cwd=None, stdin=None):
-    return subprocess.run(list(map(str,args)),check=True,input=stdin,cwd=cwd,timeout=COMMAND_TIMEOUT,text=True,stdout=subprocess.PIPE if capture else None).stdout
+    stream={'stdin':stdin} if hasattr(stdin,'fileno') else {'input':stdin}
+    return subprocess.run(list(map(str,args)),check=True,**stream,cwd=cwd,timeout=COMMAND_TIMEOUT,text=True,stdout=subprocess.PIPE if capture else None).stdout
 
 def ask(label, default): return input(f'{label} [{default}]: ').strip() or default
 
@@ -28,3 +29,13 @@ def digest(p):
         h=hashlib.sha256()
         for chunk in iter(lambda:f.read(1048576),b''): h.update(chunk)
         return h.hexdigest()
+
+
+def pull_image(image,runner=run):
+    import time
+    for attempt in range(4):
+        try:
+            return runner('docker','pull',image)
+        except subprocess.CalledProcessError:
+            if attempt==3: raise
+            time.sleep(3*2**attempt)

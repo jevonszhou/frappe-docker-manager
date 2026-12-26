@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from fdm import Manager
+from fdm_lib.base import pull_image
 from fdm_lib.backups import verify_backup, copy_backup, target_directory
 from fdm_lib.transfer import bundle, unpack, provision
 
@@ -55,6 +56,7 @@ def verify(m):
 
 
 def exercise(m,scenario):
+    if scenario=='upgrade': pull_image('frappe/erpnext:'+NEW)
     project='fdmtest'+secrets.token_hex(5)
     answers=iter([SITE,project,'18081','root','version-16','none',OLD])
     passwords=[secrets.token_hex(18) for _ in range(2)]
@@ -70,7 +72,6 @@ def exercise(m,scenario):
     seed(m)
     verify(m)
     if scenario=='upgrade':
-        subprocess.run(['docker','pull','frappe/erpnext:'+NEW],check=True)
         m.core_upgrade(NEW,True)
         for cycle in range(2):
             print('Upgrade cycle',cycle+1)

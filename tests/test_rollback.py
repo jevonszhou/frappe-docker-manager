@@ -37,9 +37,11 @@ class RollbackTests(unittest.TestCase):
 
     def compose(self,op,*args,**kw):
         if op=='ps': return ' '.join(['backend']+self.live)
-        if op=='cp' and isinstance(args[0],Path):
-            self.files[args[0].name]=fdm.digest(args[0])
+        if op=='exec' and 'stdin' in kw:
+            path=Path(kw['stdin'].name)
+            self.files[path.name]=fdm.digest(path)
             return
+        if op=='exec' and args[2] in ('mkdir','rm','rmdir'): return
         return self.fixture.compose(op,*args,**kw)
 
     def site(self,*args,**kwargs):

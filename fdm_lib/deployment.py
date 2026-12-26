@@ -1,4 +1,5 @@
 import json
+from .base import pull_image
 from .core import CoreManager
 from .config import normalize, SCHEMA
 import subprocess
@@ -25,6 +26,10 @@ from fdm_lib.recovery import (
 )
 
 from .sites import Sites, site_name
+
+# Known Compose layout for the v1 deployment path. Existing checkouts are left alone.
+UPSTREAM_REVISION='2555cfab0968e35a770920191ec22b893312d19e'
+
 
 class Deployment(Sites, CoreManager, AppManager, BackupManager, RecoveryManager):
     def __init__(self, root):
@@ -84,8 +89,10 @@ class Deployment(Sites, CoreManager, AppManager, BackupManager, RecoveryManager)
         self.c=dict(schema_version=SCHEMA,site=site,project=project,port=port,db_password=db,branch=branch,apps=apps,mode=mode,image='frappe/erpnext',tag='')
         if mode in ('official','persistent'): self.c['tag']=valid(ask('官方镜像精确标签','v16.64.0'),r'v(?:1[6-9]|[2-9][0-9])\.\d+\.\d+')
         run('git','clone','https://github.com/frappe/frappe_docker',self.repo)
+        run('git','-C',self.repo,'checkout','--detach',UPSTREAM_REVISION)
+        self.c['upstream_revision']=UPSTREAM_REVISION
         if mode=='custom': self.c['image'],self.c['tag']=self.build(apps)
-        else: run('docker','pull',self.c['image']+':'+self.c['tag'])
+        else: pull_image(self.c['image']+':'+self.c['tag'],run)
         if mode=='persistent': self.persistent_config()
         self.save(); self.dc('config','--quiet'); self.dc('up','-d')
         for i in range(60):
@@ -102,7 +109,7 @@ class Deployment(Sites, CoreManager, AppManager, BackupManager, RecoveryManager)
         self.app_site()
         if self.c['mode']=='custom': image,tag=self.build(self.c['apps'])
         else:
-            image=self.c['image']; valid(tag,r'v(?:1[6-9]|[2-9][0-9])\.\d+\.\d+'); run('docker','pull',image+':'+tag)
+            image=self.c['image']; valid(tag,r'v(?:1[6-9]|[2-9][0-9])\.\d+\.\d+'); pull_image(image+':'+tag,run)
         record=dict(action='image_update',site=self.c['site'],site_changed=False,target=tag)
         with self.maintenance(record):
             self.operation_record(record,phase='image_switch')
