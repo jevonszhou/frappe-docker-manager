@@ -1,6 +1,71 @@
-# Frappe Docker Manager v0.2.17-alpha
+# Frappe Docker Manager v0.2.18-alpha
 
 中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+
+## v0.2.18-alpha 持久化 APP 更新与回滚
+
+先在隔离的单站点 persistent 部署验证。已有部署在解压后的源码目录执行 `sh install.sh`。本版不会为历史更新补建快照。
+
+### 先查预检和维护编号
+
+```sh
+fdm --version
+fdm doctor
+fdm app update crm --latest --dry-run
+fdm history --operations --limit 10
+fdm history --app crm
+fdm history --status failed
+```
+
+`fdm history` 仍显示命令事件。回滚使用 **history --operations 第一列的维护操作编号**，与命令事件编号、备份目录编号各自独立。将下文的 ID 替换为维护操作编号。一次批量更新对应一个维护编号，统一回退同批次 APP。
+
+在测试站点执行 `fdm app update crm --latest --dirty abort` 后，只有实际发生更新才会产生新快照。本地存在修改时先核查差异。如决定暂存，使用 `--dirty stash`。更新成功不会自动应用原有修改。
+
+```sh
+fdm history --operations --limit 5
+fdm history --show ID
+fdm app rollback ID --dry-run
+```
+
+查看 backup、git_changes、events、failed_phase、migration_started、migration_completed 和 manual_check。预检读取 Git、站点、备份及 Bench 能力，不切换版本、不覆盖数据。预检通过仍须保证可创建新的保护备份，且依赖可重新安装。
+
+### 如何选择恢复路径
+
+| 状态 | 操作与边界 |
+| --- | --- |
+| Git 切换失败，依赖和站点均未改动 | 工具尝试回到原分支或提交、应用本次 stash、验证并恢复服务。若状态为 recovered，请验证实际站点，不要重复回滚。 |
+| 更新依赖或构建失败，站点尚未写入 | 先运行 `fdm recover --dry-run`。确认满足条件后用 `fdm app rollback ID` 或 `fdm recover`，按提示输入 ROLLBACK、站点和编号。重建旧依赖和资源，不覆盖数据库。 |
+| 已经尝试迁移、迁移失败或更新成功后要回退 | 单独回退源码被拒绝。必须先核实更新后的业务写入和附件，再决定是否恢复配套备份。 |
+| 快照缺失、当前提交或分支变化、有新的本地修改、新增依赖或 APP 清单变化 | 停止自动回滚，保留现场，人工核实源码、环境和数据。不要强制清空工作区。 |
+
+**迁移后的回滚会覆盖数据库和附件。** 更新后新增的业务数据可能丢失。先停用外部写入，独立保存需要保留的数据和当前备份，核查快照时间。仅在确实需要退回该批次时执行以下命令。
+
+```sh
+fdm app rollback ID --dry-run
+fdm app rollback ID --restore-backup
+```
+
+实际执行必须输入提示中的 `RESTORE 站点名 ID`。程序重新预检并创建当前状态的保护备份，按逆序恢复 Git 分支或提交及原有 stash，重新安装依赖、重建资源、运行 uv pip check，复核配套备份与站点密钥，检查复制到容器内的文件哈希后调用 Bench 恢复并迁移。不会自动强制跳过 Bench 的版本保护。回滚本身有独立维护编号和 source_id，原始更新历史保留。若本轮保护备份失败且服务已恢复，原更新记录仍可用于再次预检。
+
+### 中断与人工核查
+
+```sh
+fdm doctor
+fdm recover --dry-run
+fdm history --show ID
+```
+
+未处理的更新或回滚故障会阻止 start、restart、更新、迁移、普通 restore 和清理等写操作。可查看诊断、停止服务、保留无自动清理策略的备份或复制已有备份。发生进程中断时，先按下文核实原任务已停止，再确认 pending.json 对应的命令编号。`acknowledge` 不解除维护保护。
+
+如果必须人工修复，请在外部完成一致性检查和服务恢复。仅在确认业务数据、附件、权限、队列和前端资源均正常后，执行 `fdm recover --resolve ID --dry-run`，再执行 `fdm recover --resolve ID` 并按提示输入 RESOLVED、站点和编号。该命令要求站点与记录一致、维护已关闭、服务和 HTTP 正常、Python 依赖检查通过。它只记录人工处理结果，无法判断业务数据是否完整。不要用它绕过故障。
+
+恢复后核查 `fdm doctor`、`fdm version`、`fdm list`、登录、公开和私有附件、CSS/JS 及后台任务。真实数据库回退必须在隔离环境演练。
+
+### 快照范围与限制
+
+- 保护备份完成后、切换源码前写入 snapshots/ID.json，关联站点、APP、提交、分支、工作区状态、原运行服务、维护状态及备份清单哈希。Git 仓库的 refs/fdm/ID/before 与 refs/fdm/ID/stash 保留原提交和本次暂存对象。stash 通过 apply --index 恢复，保留原 stash。忽略文件、外部仓库和未保存的编辑器内容不在快照内。
+- 仅支持最近一次维护记录为当前版本生成的持久化 Git APP 更新。要求相同站点、镜像、已安装 APP、可用快照引用、未变化的原分支、干净的目标工作区及完整本地配套备份。镜像升级、Frappe 核心、跨多次维护和新增 APP 暂不支持自动回退。
+- 快照不包含完整 Bench 卷或 Python/Node 虚拟环境副本，依赖按旧源码重新安装。外部依赖变化、网络故障、迁移损坏或 Bench 不可用仍可能导致回滚停止。快照、Git 引用、维护历史和保护备份不会自动清理，请监控空间。
 
 ## v0.2.17-alpha 站点备份与恢复
 
@@ -338,7 +403,7 @@ v0.2.12 的安装恢复规则仍适用，更新恢复范围见上文。旧版失
 
 ## 测试与限制
 
-`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Docker 集成测试、完整环境回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。开发版本提交至 GitHub main，正式生产版尚未发布。
+`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Frappe 站点集成测试、完整环境回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。开发版本提交至 GitHub main，正式生产版尚未发布。
 
 ### v0.2.13-alpha：备份恢复安全修复
 

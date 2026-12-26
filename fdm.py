@@ -3,7 +3,7 @@ import shutil, gzip, tarfile, ast, tempfile, tomllib, argparse, contextlib, getp
 if os.name == "posix":
     import fcntl
 P=pathlib.Path
-VERSION="0.2.17-alpha"
+VERSION="0.2.18-alpha"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -183,6 +183,58 @@ def tracked(root, command, readonly):
             marker.unlink()
 
 
+def operation_by_id(root,key):
+    if not re.fullmatch('[0-9]+',key): raise ValueError('操作编号无效')
+    path=root/'operations'/(key+'.json')
+    if path.is_symlink() or not path.is_file(): raise ValueError('未找到操作记录: '+key)
+    record=json.loads(path.read_text())
+    if not isinstance(record,dict) or record.get('id')!=key: raise ValueError('操作记录编号不匹配')
+    return record
+
+
+def operation_history(root,args):
+    if args.show:
+        record=operation_by_id(root,args.show)
+        print(json.dumps(record,ensure_ascii=False,indent=2))
+        return
+    count=0
+    for path in sorted((root/'operations').glob('*.json'),reverse=True):
+        if not path.stem.isdigit(): continue
+        record=operation_by_id(root,path.stem)
+        apps=record.get('apps',[])
+        if args.app and args.app not in apps: continue
+        if args.status and record.get('status')!=args.status: continue
+        when=time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(record['started']))
+        print(record['id'],when,record['action'],record['status'],record.get('failed_phase') or record.get('phase'),
+              ','.join(apps) or '-', '备份:',P(record.get('backup') or '-').name)
+        count+=1
+        if count>=args.limit: break
+    if not count: print('暂无匹配的维护记录')
+
+
+def site_write_started(record):
+    if record.get('site_changed') is not False or record.get('migration_started') or record.get('migration_completed'):
+        return True
+    return record.get('status')=='completed' or any(
+        e.get('phase') in ('migrate','restore','site_install') for e in record.get('events',[]))
+
+
+def recovery_required(record):
+    return (record.get('action') in ('update','rollback') and
+            (record.get('manual_check') or record.get('status') in ('in_progress','recovering') or
+             (record.get('status')=='failed' and site_write_started(record))))
+
+
+def guard_mutation(root,args):
+    path=root/'operation.json'
+    if not path.exists(): return
+    record=json.loads(path.read_text())
+    if not recovery_required(record): return
+    if args.cmd in ('recover','stop') or (args.cmd=='app' and args.action=='rollback'): return
+    if args.cmd=='backup' and args.task in (None,'run','copy','unschedule') and not getattr(args,'keep',None): return
+    raise ValueError('上次 APP 操作待核查，已阻止变更。请执行 fdm history --show '+record['id']+' 和 fdm recover --dry-run')
+
+
 def history(root, limit):
     from collections import deque
     path=root/'events.jsonl'
@@ -200,7 +252,7 @@ def acknowledge(root, expected):
         raise ValueError('未找到匹配的待确认操作')
     audit(root,dict(id=expected,status='acknowledged'))
     path.unlink()
-    print('已解除操作限制。站点及服务未变更。')
+    print('已确认中断。未改变站点、服务或维护保护状态。')
 
 
 def doctor(root, lock_only=False):
@@ -221,7 +273,10 @@ def doctor(root, lock_only=False):
             last=root/'operation.json'
             if last.exists():
                 record=json.loads(last.read_text())
-                print('最近维护操作：',record.get('status'),record.get('phase'))
+                print('最近维护操作：',record.get('id'),record.get('status'),record.get('phase'))
+                if recovery_required(record):
+                    failed=True
+                    print('APP 维护保护中，请执行 fdm recover --dry-run')
                 failed |= record.get('status') in ('in_progress','recovering') or bool(record.get('manual_check'))
             m=Manager(root)
             if not m.c:
@@ -900,6 +955,138 @@ class Manager:
             self.wait_services(services)
         self.site('set-maintenance-mode','on' if record['maintenance_before'] else 'off')
 
+    def app_git(self,name,*args):
+        valid(name,r'[a-z][a-z0-9_]*')
+        return (self.exec('git','-C','apps/'+name,*args,capture=True) or '').strip()
+
+    def update_snapshot(self,record,plans,dirty):
+        key=record['id']
+        checkpoint=P(record['backup'])
+        manifest=read_manifest(checkpoint)
+        if (manifest.get('kind')!='checkpoint' or manifest.get('mode')!='persistent'
+                or manifest.get('schema_version')!=3 or manifest.get('id')!=checkpoint.name
+                or manifest['site']!=record['site']
+                or json.loads((checkpoint/'apps-lock.json').read_text())!=record['revisions_before']
+                or json.loads((checkpoint/'installed-apps.json').read_text())!=record['installed_before']):
+            raise ValueError('保护备份与更新前基线不一致')
+        apps={}
+        for n in record['apps']:
+            if n not in plans: continue
+            old=record['revisions_before'][n]
+            if self.app_git(n,'rev-parse','HEAD')!=old:
+                raise ValueError('快照前源码已变化: '+n)
+            changed=bool(self.app_git(n,'status','--porcelain'))
+            if changed!=(n in dirty): raise ValueError('快照前工作区已变化: '+n)
+            branch=self.app_git(n,'branch','--show-current')
+            self.app_git(n,'update-ref','refs/fdm/'+key+'/before',old,'')
+            apps[n]=dict(old=old,new=record['pins'][n],branch=branch,dirty=changed)
+        payload={k:record[k] for k in ('id','site','installed_before','revisions_before','running_before','maintenance_before')}
+        payload.update(schema=1,changes=apps,backup_id=checkpoint.name,
+                       manifest_hash=digest(checkpoint/'manifest.json'))
+        directory=self.root/'snapshots'
+        directory.mkdir(mode=0o700,exist_ok=True)
+        path=directory/(key+'.json')
+        if path.exists(): raise ValueError('快照已存在')
+        write(path,json.dumps(payload,indent=2))
+        self.operation_record(record,phase='snapshot_saved',snapshot_hash=digest(path))
+        print('更新快照:',key,'保护备份:',checkpoint.name,flush=True)
+        return apps
+
+    def rollback_plan(self,key):
+        record=operation_by_id(self.root,key)
+        if record!=json.loads((self.root/'operation.json').read_text()):
+            raise ValueError('仅允许回滚最近一次维护操作，禁止跨操作回退')
+        if record.get('action')!='update' or record.get('status') not in ('completed','failed','in_progress'):
+            raise ValueError('当前记录不是可回滚的 APP 更新')
+        if self.c['mode']!='persistent' or self.c['site']!=record['site']:
+            raise ValueError('站点或部署模式不符')
+        snapshot=self.root/'snapshots'/(key+'.json')
+        if snapshot.is_symlink() or not snapshot.is_file() or digest(snapshot)!=record.get('snapshot_hash'):
+            raise ValueError('快照缺失或已变化')
+        snap=json.loads(snapshot.read_text())
+        for field in ('id','site','installed_before','revisions_before','maintenance_before','running_before'):
+            if snap[field]!=record[field]: raise ValueError('快照与操作记录不符')
+        if snap['schema']!=1 or set(snap['changes'])!=set(record['apps']):
+            raise ValueError('更新包含新增依赖或安装操作，不能自动回滚')
+        if site_write_started(record) and set(record['git_changes'])!=set(snap['changes']):
+            raise ValueError('站点已变化且源码操作不完整，需人工恢复')
+        folder=resolve_backup(backup_root(self),snap['backup_id'])
+        if digest(folder/'manifest.json')!=snap['manifest_hash']:
+            raise ValueError('配套备份清单已变更')
+        m,_,roles=verify_backup(folder)
+        if (m.get('schema_version')!=3 or m.get('kind')!='checkpoint' or m['mode']!='persistent'
+            or m['site']!=record['site'] or m['image']!=self.c['image']+':'+self.c['tag']
+            or json.loads((folder/'apps-lock.json').read_text())!=snap['revisions_before']
+            or json.loads((folder/'installed-apps.json').read_text())!=snap['installed_before']):
+            raise ValueError('配套备份与更新快照不匹配')
+        self.app_site()
+        self.check_restore_keys(folder,roles)
+        if self.installed_apps()!=snap['installed_before']: raise ValueError('站点 APP 已变化')
+        if not isinstance(snap['maintenance_before'],bool) or not set(snap['running_before'])<=set(SERVICES[1:6]):
+            raise ValueError('快照服务状态无效')
+        expected=snap['revisions_before'].copy()
+        changes=record['git_changes']
+        if not changes or not set(changes)<=set(snap['changes']): raise ValueError('无可回滚的 Git 变更')
+        for n,item in changes.items():
+            original=snap['changes'][n]
+            if any(item[k]!=original[k] for k in ('old','new','branch')) or item.get('stash_pending') or item.get('restored'):
+                raise ValueError('源码回退状态异常: '+n)
+            if original['dirty']!=bool(item.get('stash')): raise ValueError('暂存记录不完整: '+n)
+            for ref,sha in [('before',item['old']),('stash',item.get('stash'))]:
+                if sha and self.app_git(n,'rev-parse','refs/fdm/'+key+'/'+ref)!=sha:
+                    raise ValueError('Git 快照引用不符: '+n)
+            if item['branch'] and self.app_git(n,'rev-parse','refs/heads/'+item['branch'])!=item['old']:
+                raise ValueError('原分支已移动: '+n)
+            if self.app_git(n,'status','--porcelain'): raise ValueError('工作区存在修改，禁止覆盖: '+n)
+            if self.app_git(n,'branch','--show-current'): raise ValueError('当前分支已改变: '+n)
+            expected[n]=item['new']
+            print(n,item['new'],'->',item['old'],'恢复 stash' if item.get('stash') else '')
+        if self.revisions()!=expected: raise ValueError('当前源码版本与更新记录不符')
+        helptext=self.bench('setup','requirements','--help',capture=True)
+        for n in changes: requirements_args(helptext,n)
+        print('配套备份:',folder.name)
+        if site_write_started(record):
+            print('已越过站点写入边界，必须使用 --restore-backup，备份之后的数据库和附件变更可能丢失。')
+        else:
+            print('未进入站点写入阶段，仅恢复代码、依赖、资源和服务。')
+        return record,folder,m,roles,helptext,expected
+
+    def rollback(self,key,dry_run=False,restore_backup=False):
+        source,folder,m,roles,helptext,expected=self.rollback_plan(key)
+        database=site_write_started(source)
+        if dry_run: return
+        if database!=restore_backup: raise ValueError('迁移或站点写入后必须指定 --restore-backup，写入前禁止覆盖数据')
+        phrase=('RESTORE ' if database else 'ROLLBACK ')+self.c['site']+' '+key
+        if input('输入 '+phrase+' 确认回滚: ')!=phrase: raise ValueError('取消回滚')
+        if self.rollback_plan(key)[0]!=source: raise ValueError('确认期间操作记录变化')
+        record=dict(action='rollback',source_id=key,site=self.c['site'],apps=source['apps'],
+                    git_changes=source['git_changes'],revisions_before=expected,site_changed=False,
+                    restore_checkpoint=folder.name if database else None,manual_check=True)
+        with self.maintenance(record):
+            self.operation_record(record,phase='rollback_check',changes_started=True)
+            if self.revisions()!=expected or self.installed_apps()!=source['installed_before']:
+                raise ValueError('保护备份期间源码或站点 APP 变化')
+            self.rollback_checkouts(record)
+            if self.revisions()!=source['revisions_before']: raise ValueError('回退后源码版本不符')
+            for n in record['git_changes']:
+                self.operation_record(record,phase='rollback_dependencies',current_app=n)
+                self.bench(*requirements_args(helptext,n))
+                self.build_assets(record,n,'app')
+            self.operation_record(record,phase='rollback_check')
+            self.exec('uv','pip','check','--python','/home/frappe/frappe-bench/env/bin/python')
+            if database:
+                if verify_backup(folder)[0]!=m: raise ValueError('配套备份已变化')
+                self.check_restore_keys(folder,roles)
+                self.restore_payload(record,folder,m,roles)
+            self.operation_record(record,phase='rollback_cache')
+            self.site('clear-cache')
+            self.site('clear-website-cache')
+            if self.installed_apps()!=source['installed_before']: raise ValueError('恢复后 APP 清单异常')
+            if source['status']!='completed':
+                record['running_before']=source['running_before']
+                record['maintenance_before']=source['maintenance_before']
+        print('回滚完成，请核查站点数据、附件和后台任务。')
+
     def rollback_checkouts(self,record):
         for name,item in reversed(list(record.get('git_changes',{}).items())):
             def git(*args):
@@ -919,7 +1106,7 @@ class Manager:
     def recover_pre_site(self, record):
         if record.get('error') in ('TimeoutExpired','KeyboardInterrupt') or record.get('recovery_error') in ('TimeoutExpired','KeyboardInterrupt'):
             raise ValueError('上次维护被中断，请人工检查后恢复')
-        if record.get('site')!=self.c['site'] or record.get('site_changed') is not False:
+        if record.get('site')!=self.c['site'] or site_write_started(record):
             raise ValueError('无法确认站点状态，禁止自动恢复')
         if record.get('action')=='update':
             if record.get('environment_changed') is not False or not record.get('rollback_verified'):
@@ -951,10 +1138,38 @@ class Manager:
                 if record['running_before']: self.dc('stop',*record['running_before'])
             raise
         print('已尝试恢复原有服务，请验证网页和静态资源。',flush=True)
-    def recover(self):
+    def recover(self,dry_run=False,resolve=None):
         path=self.root/'operation.json'
         if not path.exists(): raise ValueError('无操作记录')
         record=json.loads(path.read_text())
+        if record.get('site')!=self.c['site']: raise ValueError('操作站点不符')
+        if resolve:
+            if resolve!=record.get('id') or not recovery_required(record): raise ValueError('待核查编号不匹配')
+            self.app_site()
+            if self.health(SERVICES): raise ValueError('仍有服务异常')
+            config=json.loads(self.exec('cat','sites/'+self.c['site']+'/site_config.json',capture=True))
+            if config.get('maintenance_mode',0) not in (0,'0'): raise ValueError('站点仍在维护中')
+            self.ping()
+            self.exec('uv','pip','check','--python','/home/frappe/frappe-bench/env/bin/python')
+            if dry_run: return
+            phrase='RESOLVED '+self.c['site']+' '+resolve
+            if input('仅在已人工修复并核实数据库和附件后输入 '+phrase+': ')!=phrase: raise ValueError('取消确认')
+            self.operation_record(record,status='resolved',manual_check=False,phase='manual_resolution')
+            return
+        if dry_run:
+            print('操作:',record.get('id'),record['action'],record['status'],record.get('failed_phase',record.get('phase')))
+            print('保护备份:',record.get('backup','无'))
+            if site_write_started(record): print('站点写入可能已开始，禁止自动恢复服务。')
+            if record.get('action')=='update' and record.get('snapshot_hash') and recovery_required(record):
+                self.rollback_plan(record['id'])
+                print('请核查后使用 fdm app rollback',record['id'])
+            elif recovery_required(record): print('需要人工核查。')
+            return
+        if record.get('action')=='update' and recovery_required(record) and record.get('snapshot_hash'):
+            if site_write_started(record):
+                raise ValueError('已触及站点数据，禁止自动恢复。请先执行 fdm app rollback '+record['id']+' --dry-run')
+            if not record.get('rollback_verified'):
+                return self.rollback(record['id'])
         if not all(k in record for k in ('installed_before','revisions_before','running_before','maintenance_before')):
             raise ValueError('旧版记录缺少恢复基线，请按 README 手动检查恢复')
         self.app_site()
@@ -983,14 +1198,24 @@ class Manager:
             yield
             self.operation_record(record,phase='resume')
             self.resume_services(record)
-            self.operation_record(record,status='completed',phase='completed')
+            self.operation_record(record,status='completed',phase='completed',manual_check=False)
         except (Exception,KeyboardInterrupt) as error:
             failed=record['phase']
+            return_to_source=False
             record.update(failed_phase=failed,error=type(error).__name__,status='failed')
             try:
                 if touched and interrupted(error):
                     record['manual_check']=True
-                elif touched and failed in ('maintenance','stop','backup','prepared','copy'):
+                elif record['action']=='rollback' and failed in ('snapshot','maintenance','stop','backup','prepared'):
+                    if touched: self.resume_services(record,restart=False)
+                    previous=operation_by_id(self.root,record['source_id'])
+                    self.operation_record(record,manual_check=False,changes_started=False)
+                    write(self.root/'operation.json',json.dumps(previous,indent=2))
+                    print('回滚准备失败，未切换源码，保留原更新记录。',file=sys.stderr)
+                    return_to_source=True
+                elif touched and record['action']=='rollback':
+                    record['manual_check']=True
+                elif touched and failed in ('maintenance','stop','backup','prepared','copy','snapshot_saved'):
                     self.resume_services(record,restart=False)
                     record['services_restored']=True
                 elif touched and not record['site_changed'] and record['action']=='update' and not record['environment_changed']:
@@ -1006,7 +1231,9 @@ class Manager:
                 if interrupted(recovery):
                     self.operation_record(record)
                     raise
+            if return_to_source: raise
             if record.get('manual_check') and not interrupted(error):
+                running=sorted(set(running)|set(record.get('running_before',[])))
                 for label,fn,args in [('maintenance',self.site,('set-maintenance-mode','on')),('stop',self.dc,('stop',*running))]:
                     if label=='stop' and not running: continue
                     try: fn(*args)
@@ -1240,6 +1467,7 @@ class Manager:
         record=dict(action=action,selected=selected,pins=pins,environment_changed=False,git_changes={},apps=names,status='in_progress',site=self.c['site'],site_changed=False,installed_before=sorted(installed),revisions_before=self.revisions())
         self.operation_record(record,phase='preflight')
         with self.maintenance(record):
+            if action=='update': snapshot=self.update_snapshot(record,plans,dirty_apps)
             for n in names:
                 self.operation_record(record,phase='app_prepare',current_app=n)
                 print('执行 '+action+': '+n,flush=True)
@@ -1263,6 +1491,7 @@ class Manager:
                     self.exec('git','-C','apps/'+n,'fetch',remote,target)
                     if self.exec('git','-C','apps/'+n,'rev-parse','FETCH_HEAD^{commit}',capture=True).strip()!=pins[n]: raise ValueError('远程版本已变化: '+n)
                     item=dict(old=before,new=pins[n],branch=self.exec('git','-C','apps/'+n,'branch','--show-current',capture=True).strip())
+                    if item['branch']!=snapshot[n]['branch']: raise ValueError('更新前分支已变化')
                     record['git_changes'][n]=item
                     if n in dirty_apps:
                         if not self.exec('git','-C','apps/'+n,'status','--porcelain',capture=True).strip(): raise ValueError('工作区已变化')
@@ -1273,6 +1502,7 @@ class Manager:
                         stash=self.exec('git','-C','apps/'+n,'rev-parse','refs/stash',capture=True).strip()
                         if not self.exec('git','-C','apps/'+n,'log','-1','--format=%s',stash,capture=True).strip().endswith(': '+marker):
                             raise ValueError('无法确认本次 Git stash')
+                        self.app_git(n,'update-ref','refs/fdm/'+record['id']+'/stash',stash,'')
                         item.update(stash=stash,stash_pending=False)
                         self.operation_record(record,phase='stash_saved')
                         dest=self.root/'code-backups'; dest.mkdir(mode=0o700,exist_ok=True)
@@ -1293,9 +1523,9 @@ class Manager:
                     self.bench('remove-app',n)
             self.operation_record(record,phase='dependency_check')
             self.exec('uv','pip','check','--python','/home/frappe/frappe-bench/env/bin/python')
-            self.operation_record(record,phase='migrate',site_changed=True)
+            self.operation_record(record,phase='migrate',site_changed=True,migration_started=True)
             self.site('migrate')
-            self.operation_record(record,phase='cache')
+            self.operation_record(record,phase='cache',migration_completed=True)
             self.site('clear-cache')
             self.site('clear-website-cache')
             self.operation_record(record,phase='save')
@@ -1379,38 +1609,44 @@ class Manager:
         if m.get('schema_version')==3:
             if m['mode']!=self.c['mode'] or json.loads((folder/'installed-apps.json').read_text())!=self.installed_apps():
                 raise ValueError('部署模式或已安装 APP 清单不匹配')
-        db,pub,priv=(folder/roles[role] for role in ('database','public_files','private_files'))
         print('恢复批次: '+batch); print(json.dumps(roles,ensure_ascii=False,indent=2))
         self.app_site()
-        def check_keys():
-            current=json.loads(self.exec('cat','sites/'+self.c['site']+'/site_config.json',capture=True))
-            for name in (roles['site_config'],'site_config.json'):
-                saved=json.loads((folder/name).read_text())
-                if not isinstance(saved,dict) or not isinstance(current,dict): raise ValueError('站点配置无效')
-                if current.get('encryption_key')!=saved.get('encryption_key'): raise ValueError('加密密钥不匹配，禁止自动恢复')
-        check_keys()
+        self.check_restore_keys(folder,roles)
         if dry_run:
             print('恢复预检通过，未执行写入。')
             return
         if input('输入站点名确认覆盖: ')!=self.c['site']: raise ValueError('取消')
         if verify_backup(folder)[0]!=m: raise ValueError('确认期间备份发生变化')
-        check_keys()
+        self.check_restore_keys(folder,roles)
         record=dict(action='restore',site=self.c['site'],site_changed=False,source=str(folder),batch=batch)
         with self.maintenance(record):
             self.operation_record(record,phase='copy')
-            check_keys()
-            target='/home/frappe/frappe-bench/sites/'+self.c['site']+'/private/backups/'
-            for p in (db,pub,priv):
-                if digest(p)!=m['files'][p.name]: raise ValueError('预检后备份发生变化')
-                self.dc('cp',p,'backend:'+target+p.name)
-                if m.get('schema_version')==3:
-                    copied=self.exec('sha256sum','--',target+p.name,capture=True).split()
-                    if not copied or copied[0]!=m['files'][p.name]:
-                        raise ValueError('容器内恢复文件校验失败: '+p.name)
-            self.operation_record(record,phase='restore',site_changed=True)
-            self.site('restore',target+db.name,'--with-public-files',target+pub.name,'--with-private-files',target+priv.name,'--db-root-password',self.c['db_password'])
-            self.operation_record(record,phase='migrate')
-            self.site('migrate')
+            self.check_restore_keys(folder,roles)
+            self.restore_payload(record,folder,m,roles)
+
+    def check_restore_keys(self,folder,roles):
+        current=json.loads(self.exec('cat','sites/'+self.c['site']+'/site_config.json',capture=True))
+        for name in (roles['site_config'],'site_config.json'):
+            saved=json.loads((folder/name).read_text())
+            if not isinstance(saved,dict) or not isinstance(current,dict): raise ValueError('站点配置无效')
+            if current.get('encryption_key')!=saved.get('encryption_key'): raise ValueError('加密密钥不匹配，禁止自动恢复')
+
+    def restore_payload(self,record,folder,m,roles):
+        db,pub,priv=(folder/roles[role] for role in ('database','public_files','private_files'))
+        target='/home/frappe/frappe-bench/sites/'+self.c['site']+'/private/backups/'
+        for p in (db,pub,priv):
+            if digest(p)!=m['files'][p.name]: raise ValueError('预检后备份发生变化')
+            self.dc('cp',p,'backend:'+target+p.name)
+            if m.get('schema_version')==3:
+                copied=self.exec('sha256sum','--',target+p.name,capture=True).split()
+                if not copied or copied[0]!=m['files'][p.name]:
+                    raise ValueError('容器内恢复文件校验失败: '+p.name)
+        self.operation_record(record,phase='restore',site_changed=True)
+        self.site('restore',target+db.name,'--with-public-files',target+pub.name,'--with-private-files',target+priv.name,'--db-root-password',self.c['db_password'])
+        self.operation_record(record,phase='migrate',migration_started=True)
+        self.site('migrate')
+        self.operation_record(record,phase='migrated',migration_completed=True)
+
     def update(self,tag):
         self.app_site()
         if self.c['mode']=='custom': image,tag=self.build(self.c['apps'])
@@ -1435,7 +1671,12 @@ def main():
     p.add_argument('--debug',action='store_true',help='显示异常调用位置（不输出命令参数）')
     p.add_argument('--command-timeout',type=command_timeout,default=os.environ.get('FDM_COMMAND_TIMEOUT','3600'),help='每条部署外部命令的超时秒数，默认 3600')
     sub=p.add_subparsers(dest='cmd',required=True)
-    sub.add_parser('history',help='查看最近命令事件').add_argument('--limit',type=event_limit,default=20)
+    hist=sub.add_parser('history',help='命令事件或维护操作记录')
+    hist.add_argument('--limit',type=event_limit,default=20)
+    hist.add_argument('--operations',action='store_true')
+    hist.add_argument('--show',metavar='ID')
+    hist.add_argument('--app')
+    hist.add_argument('--status')
     sub.add_parser('doctor').add_argument('--lock-only',action='store_true')
     sub.add_parser('acknowledge',help='确认已人工核查中断的操作').add_argument('id')
     i=sub.add_parser('install'); i.add_argument('--mode',choices=['official','custom','persistent'],default='official')
@@ -1450,12 +1691,19 @@ def main():
             q.add_argument('--dry-run',action='store_true',help='仅预检版本和依赖')
         if action in ('update','install'):
             q.add_argument('--assets',choices=('auto','app'),default='auto',help='自动判断或强制按 APP 构建')
+    rb=actions.add_parser('rollback',help='回滚最近一次持久化 APP 更新')
+    rb.add_argument('id')
+    rb.add_argument('--dry-run',action='store_true')
+    rb.add_argument('--restore-backup',action='store_true',help='恢复对应更新前数据库和附件')
     reg=actions.add_parser('registry').add_subparsers(dest='registry_action',required=True)
     reg.add_parser('list')
     add=reg.add_parser('add'); add.add_argument('name'); add.add_argument('url')
     reg.add_parser('remove').add_argument('name')
     for action in ('releases','branches','search'): actions.add_parser(action).add_argument('name')
-    sub.add_parser('migrate'); sub.add_parser('recover',help='恢复满足安全检查的安装或更新服务')
+    sub.add_parser('migrate')
+    recovery=sub.add_parser('recover',help='恢复满足安全检查的安装或更新服务')
+    recovery.add_argument('--dry-run',action='store_true')
+    recovery.add_argument('--resolve',metavar='ID',help='人工修复后核实并标记完成')
     sub.add_parser('check-update',help='检查 GitHub 工具版本')
     su=sub.add_parser('self-update',help='从 GitHub 更新工具'); su.add_argument('--yes',action='store_true')
     a=p.parse_args()
@@ -1465,7 +1713,9 @@ def main():
         _,batch,roles=verify_backup(a.folder); print('校验通过: '+batch); print(json.dumps(roles,ensure_ascii=False,indent=2)); return
     root=P(a.root).expanduser().resolve(); root.mkdir(parents=True,mode=0o700,exist_ok=True)
     os.umask(0o077)
-    if a.cmd=='history': return history(root,a.limit)
+    if a.cmd=='history':
+        if a.show or a.operations or a.app or a.status: return operation_history(root,a)
+        return history(root,a.limit)
     if a.cmd=='doctor': return doctor(root,a.lock_only)
     if getattr(a,'dry_run',False):
         with operation_lock(root,a.lock_timeout,shared=True):
@@ -1481,6 +1731,7 @@ def main():
             return acknowledge(root,a.id)
         name='app '+a.action if a.cmd=='app' else a.cmd
         if a.cmd=='backup': name+=' '+(a.task or 'run')
+        if not readonly: guard_mutation(root,a)
         with tracked(root,name,readonly):
             return dispatch(root,a)
 
@@ -1503,6 +1754,7 @@ def dispatch(root,a):
     if not m.c: raise ValueError('尚未初始化')
     if a.cmd in ['start','stop','restart','status']: return m.dc(*{'start':['up','-d'],'stop':['stop'],'restart':['restart'],'status':['ps']}[a.cmd])
     if a.cmd=='app':
+        if a.action=='rollback': return m.rollback(a.id,a.dry_run,a.restore_backup)
         names=a.names
         if a.all and (a.action!='update' or names or a.ref): raise ValueError('--all 仅支持不指定 APP 和版本的更新')
         if a.latest and (a.action not in ('install','update') or a.ref or any('@' in n for n in names)):
@@ -1516,7 +1768,7 @@ def dispatch(root,a):
             return m.image_app(a.action,names)
         if a.action=='install': names=normalize_install_sources(root,names)
         return m.dynamic(a.action,names,a.ref,a.dirty,getattr(a,'dry_run',False),getattr(a,'assets','auto'))
-    if a.cmd=='recover': return m.recover()
+    if a.cmd=='recover': return m.recover(a.dry_run,a.resolve)
     if a.cmd=='migrate':
         m.app_site()
         with m.maintenance(): m.site('migrate')

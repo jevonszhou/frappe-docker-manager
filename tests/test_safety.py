@@ -81,6 +81,10 @@ class SafetyTests(unittest.TestCase):
 
     def test_git_rollback_with_user_edits(self):
         m=self.m
+        (self.root/'checkpoint').mkdir()
+        (self.root/'checkpoint'/'manifest.json').write_text(json.dumps(dict(
+            schema_version=3,kind='checkpoint',mode='persistent',id='checkpoint',site='frappe.local',image='test',files={})))
+        (self.root/'checkpoint'/'installed-apps.json').write_text('["crm","frappe"]')
         repo=self.root/'apps'/'crm'
         repo.mkdir(parents=True)
         def git(*args):
@@ -93,6 +97,7 @@ class SafetyTests(unittest.TestCase):
         git('add','file')
         git('commit','-m','old')
         old=git('rev-parse','HEAD')
+        (self.root/'checkpoint'/'apps-lock.json').write_text(json.dumps({'crm':old}))
         f.write_text('new')
         git('commit','-am','new')
         new=git('rev-parse','HEAD')

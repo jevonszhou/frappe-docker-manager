@@ -13,3 +13,4 @@ registry.json
 pending.json
 events.jsonl
 .lock
+snapshots/
