@@ -3,7 +3,7 @@ import gzip, tarfile, ast, tempfile, tomllib, argparse, contextlib, getpass, jso
 if os.name == "posix":
     import fcntl
 P=pathlib.Path
-VERSION="0.2.15-alpha"
+VERSION="0.2.16-alpha"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -363,6 +363,26 @@ def choose_ref(name, supplied=None):
     if not ref: raise ValueError('未指定版本: '+name)
     return ref
 
+def release_number(version):
+    match=re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)',version or '')
+    if not match:
+        raise ValueError('无法自动比较版本，请指定 --ref: '+str(version))
+    return tuple(map(int,match.groups()))
+
+
+def asset_scope(paths):
+    # Use git diff --no-renames so removed assets are also considered.
+    if not paths:
+        return 'app'
+    for path in paths:
+        if path in ('README.md','CHANGELOG.md','LICENSE'):
+            continue
+        if path.endswith('.py') and path.split('/')[-1] not in ('hooks.py','setup.py','build.py') and '/public/' not in '/'+path:
+            continue
+        return 'app'
+    return 'skip'
+
+
 def stable_tags(url):
     out=run('git','ls-remote','--tags','--refs',url,capture=True)
     tags=[]
@@ -389,15 +409,23 @@ def declared_dependencies(pyproject, hooks):
     data=tomllib.loads(pyproject) if pyproject else {}
     deps=data.get('tool',{}).get('bench',{}).get('frappe-dependencies',{})
     if not isinstance(deps,dict): raise ValueError('无法解析 frappe-dependencies')
+    if any(not isinstance(spec,str) or not spec.strip() for spec in deps.values()):
+        raise ValueError('APP 依赖约束必须是非空字符串')
     result=dict(deps)
     if hooks:
-        for node in ast.parse(hooks).body:
+        try: body=ast.parse(hooks).body
+        except SyntaxError as exc: raise ValueError('无法解析 hooks.py') from exc
+        for node in body:
+            if isinstance(node,ast.AugAssign) and isinstance(node.target,ast.Name) and node.target.id=='required_apps':
+                raise ValueError('required_apps 非静态声明，需人工确认')
             if isinstance(node,(ast.Assign,ast.AnnAssign)):
                 targets=node.targets if isinstance(node,ast.Assign) else [node.target]
                 if any(isinstance(t,ast.Name) and t.id=='required_apps' for t in targets):
                     try: values=ast.literal_eval(node.value)
                     except (ValueError,TypeError): raise ValueError('required_apps 非静态声明，需人工确认')
                     if isinstance(values,str): values=[values]
+                    if not isinstance(values,(list,tuple)) or not all(isinstance(v,str) for v in values):
+                        raise ValueError('required_apps 必须为字符串或静态字符串列表')
                     for value in values:
                         name=value.rstrip('/').split('/')[-1].removesuffix('.git')
                         result.setdefault(name,'')
@@ -415,9 +443,13 @@ def remote_metadata(url, ref, name):
         if not hooks: raise CompatibilityError('仓库缺少目标 APP hooks.py: '+name)
         if py and tomllib.loads(py).get('project',{}).get('name',name).replace('-','_')!=name: raise CompatibilityError('仓库 APP 标识不匹配: '+name)
         version=tomllib.loads(py).get('project',{}).get('version') if py else None
+        if version is not None and not isinstance(version,str): raise CompatibilityError('APP 版本声明无效: '+name)
         if not version:
             match=re.search(r'''(?m)^__version__\s*=\s*['"]([^'"]+)['"]''',read(name+'/__init__.py'))
             if match: version=match.group(1)
+        tag=ref.removeprefix('refs/tags/')
+        if ref.startswith('refs/tags/') and re.fullmatch(r'v?\d+\.\d+\.\d+',tag) and version and tag.lstrip('v')!=version.lstrip('v'):
+            raise CompatibilityError(f'{name} 标签 {tag} 与源码版本 {version} 不一致')
         return sha, declared_dependencies(py,hooks), version
 
 def ask(label, default): return input(f'{label} [{default}]: ').strip() or default
@@ -697,9 +729,15 @@ class Manager:
         def read(path):
             return self.exec('sh','-c','if test -f "$1"; then cat "$1"; fi','sh','apps/'+n+'/'+path,capture=True)
         return declared_dependencies(read('pyproject.toml'),read(n+'/hooks.py'))
-    def dependency_plan(self,names,available,installed,explicit,ref,action,plans):
+    def dependency_plan(self,names,available,installed,explicit,ref,action,plans,preview=False):
         versions={l.split()[0]:l.split()[1] for l in self.bench('version',capture=True).splitlines() if len(l.split())>=2}
         cache={}; tag_cache={}; attempts=0
+        urls={n:self.exec('git','-C','apps/'+n,'remote','get-url',remote,capture=True).strip()
+              for n,(remote,target) in plans.items()}
+        local_cache={}
+        def local(n):
+            if n not in local_cache: local_cache[n]=self.local_metadata(n)
+            return local_cache[n]
         def remote(n, url, target):
             key=(n,url,target)
             if key not in cache: cache[key]=remote_metadata(url,target,n)
@@ -709,6 +747,8 @@ class Manager:
             if not version: raise CompatibilityError(f'无法确认 {dep} 版本约束 {spec}')
             try: self.exec('env/bin/python','-c','from packaging.specifiers import SpecifierSet; from packaging.version import Version; import sys; sys.exit(0 if Version(sys.argv[1]) in SpecifierSet(sys.argv[2]) else 1)',str(version),str(spec))
             except subprocess.CalledProcessError: raise CompatibilityError(f'{n} 依赖 {dep} {spec}，目标版本 {version} 不满足或约束无法解析')
+        if installed-set(available):
+            raise CompatibilityError('已安装 APP 缺少源码: '+', '.join(sorted(installed-set(available))))
         def evaluate(choices):
             order=[]; visiting=set(); metadata={}; selected={}; pins={}
             def visit(n):
@@ -716,10 +756,25 @@ class Manager:
                 if n in order: return
                 visiting.add(n)
                 if n in plans and action=='update':
-                    remote_name,target=plans[n]; url=self.exec('git','-C','apps/'+n,'remote','get-url',remote_name,capture=True).strip()
-                    sha,deps,version=remote(n,url,target); pins[n]=sha
+                    _,target=plans[n]
+                    if target=='latest':
+                        if n not in choices: raise NeedRelease(n)
+                        tag=choices[n]
+                        target='refs/tags/'+tag if tag else None
+                        selected[n]=tag or '保留当前版本'
+                    if target:
+                        sha,deps,version=remote(n,urls[n],target)
+                        if n in selected:
+                            if not version or version.removeprefix('v')!=tag.removeprefix('v'):
+                                raise CompatibilityError(f'{n} 标签 {tag} 与源码版本 {version} 不一致')
+                        pins[n]=sha
+                    else:
+                        deps=local(n); version=versions[n]
                 elif n not in available:
-                    if n not in CAT: discover_repo(self.root,n)
+                    if n=='frappe': raise CompatibilityError('Bench 中缺少 Frappe')
+                    if n not in CAT:
+                        if preview: raise CompatibilityError('请先登记依赖仓库: '+n)
+                        discover_repo(self.root,n)
                     url,_=CAT[n]; branch=explicit.get(n) or (ref if action=='install' and n in names else None)
                     if not branch or branch=='latest':
                         if n not in choices: raise NeedRelease(n)
@@ -727,7 +782,7 @@ class Manager:
                     target=resolve_ref(url,branch); sha,deps,version=remote(n,url,target); selected[n]=branch; pins[n]=sha
                     if not version and re.fullmatch(r'v?\d+\.\d+\.\d+',branch): version=branch.lstrip('v')
                 else:
-                    deps=self.local_metadata(n); version=versions.get(n)
+                    deps=local(n); version=versions.get(n)
                     wanted=explicit.get(n) or (ref if action=='install' and n in names else None)
                     if wanted and wanted!='latest':
                         if n not in CAT: raise ValueError('无法核对已有 APP 版本: '+n)
@@ -741,8 +796,10 @@ class Manager:
             # Protect already installed consumers when a dependency is updated.
             for n in installed-set(metadata):
                 if n in available:
-                    for dep,spec in self.local_metadata(n).items():
+                    for dep,spec in local(n).items():
                         if dep in metadata: check(n,dep,spec,metadata[dep][1])
+            for n in plans:
+                print(f'{n} 版本: {versions.get(n) or "未知"} -> {metadata[n][1] or "未知"}')
             return order,selected,pins
         def search(choices):
             nonlocal attempts
@@ -751,14 +808,25 @@ class Manager:
             try: return evaluate(choices)
             except NeedRelease as e:
                 n=e.name
-                if n not in tag_cache: tag_cache[n]=stable_tags(CAT[n][0])
+                if n not in tag_cache:
+                    tags=stable_tags(urls[n] if n in urls else CAT[n][0])
+                    if n in urls:
+                        current=release_number(versions.get(n))
+                        if not tags: raise CompatibilityError(n+' 无正式版本，请指定 --ref')
+                        tags=[t for t in tags if release_number(t)>current]+[None]
+                    tag_cache[n]=tags
                 last='没有正式版本标签'
                 for tag in tag_cache[n]:
                     try: return search({**choices,n:tag})
-                    except CompatibilityError as err: last=str(err)
+                    except CompatibilityError as err:
+                        last=str(err)
+                        if n in urls and tag: print(f'{n} 跳过 {tag}: {last}')
                 raise CompatibilityError(f'{n} 无可确认兼容的正式版本：{last}；请显式指定 APP@REF')
         result=search({})
-        for n,tag in result[1].items(): print(f'{n} 选定版本: {tag}',flush=True)
+        for n,tag in result[1].items():
+            if n in plans and n in result[2]:
+                plans[n]=(plans[n][0],'refs/tags/'+tag)
+            print(f'{n} 选定版本: {tag}',flush=True)
         return result
     def app_site(self):
         # Only site directories containing site_config.json count as sites.
@@ -787,12 +855,28 @@ class Manager:
                 self.operation_record(record,phase=action,current_app=n,site_changed=True)
                 if action=='install': self.site('install-app',n)
                 else: self.site('uninstall-app',n,'--yes')
-    def dynamic(self,action,names,ref=None,dirty="ask"):
+    def build_assets(self,record,name,policy,before=None):
+        scope='app'
+        if policy=='auto' and before:
+            raw=self.exec('git','-C','apps/'+name,'diff','--no-renames','--name-only','-z',before,'HEAD','--',capture=True)
+            scope=asset_scope(raw.rstrip('\0').split('\0')) if raw else 'app'
+            if scope=='skip':
+                # If public assets are present, require the expected Bench link to resolve.
+                link=self.exec('sh','-c','if [ ! -d "apps/$1/$1/public" ] || [ "sites/assets/$1" -ef "apps/$1/$1/public" ]; then echo ok; fi','sh',name,capture=True)
+                if link.strip()!='ok': scope='app'
+        record.setdefault('asset_plan',{})[name]=scope
+        self.operation_record(record,phase='assets')
+        print(f'{name} 资源构建: {scope}',flush=True)
+        if scope=='app':
+            self.bench('build','--app',name)
+
+    def dynamic(self,action,names,ref=None,dirty="ask",preview=False,assets='auto'):
         explicit={}
         for item in names:
             name,sep,value=item.partition("@")
             if sep:
                 if not value or ref or action not in ("install","update"): raise ValueError("版本参数冲突")
+                if name in explicit: raise ValueError("重复指定 APP 版本: "+name)
                 explicit[name]=value
         names=list(dict.fromkeys(item.partition("@")[0] for item in names))
         dirty_apps=set()
@@ -800,41 +884,52 @@ class Manager:
         self.app_site()
         available=self.exec('ls','apps',capture=True).split()
         installed={line.split()[0] for line in self.site('list-apps',capture=True).splitlines() if line.strip()}
-        plans={}
+        plans={}; heads={}
         if action=='install':
             if ref and len(names)!=1: raise ValueError('--ref 仅支持单个目标 APP')
             requested=set(names)
         for n in names:
             valid(n,r'[a-z][a-z0-9_]*')
-            if n=='frappe' and action in ('remove','uninstall'): raise ValueError('不可移除或安装 Framework')
+            if n=='frappe' and action in ('remove','uninstall','update'): raise ValueError('不支持通过 APP 命令变更 Framework')
             if action in ('update','remove') and n not in available: raise ValueError('APP 不存在: '+n)
             if action=='remove' and n in installed: raise ValueError('请先从站点卸载 '+n)
             if action=='update':
                 if self.exec('sh','-c','test -e "$1/.git" && echo yes || true','sh','apps/'+n,capture=True).strip()!='yes': raise ValueError('镜像预置 APP 不支持 Git 更新: '+n)
-                print(n+' 当前 Commit: '+self.exec('git','-C','apps/'+n,'rev-parse','HEAD',capture=True).strip(),flush=True)
-                target=choose_ref(n,explicit.get(n) or ref); valid(target,r'[A-Za-z0-9][A-Za-z0-9._/-]*')
+                heads[n]=self.exec('git','-C','apps/'+n,'rev-parse','HEAD',capture=True).strip()
+                print(n+' 当前 Commit: '+heads[n],flush=True)
+                target=choose_ref(n,explicit.get(n) or ref or ('latest' if preview else None)); valid(target,r'[A-Za-z0-9][A-Za-z0-9._/-]*')
                 status=self.exec('git','-C','apps/'+n,'status','--porcelain',capture=True).strip()
                 if status:
                     print(f'{n} 本地修改:\n{status}')
-                    choice=dirty
-                    if choice=='ask':
-                        choice=input('输入 stash 保存修改后更新，其他输入取消: ').strip() if sys.stdin.isatty() else 'abort'
-                    if choice not in ('stash','backup'): raise ValueError('取消更新: '+n)
                     dirty_apps.add(n)
                 remotes=self.exec('git','-C','apps/'+n,'remote',capture=True).split()
                 remote=next((r for r in ('upstream','origin') if r in remotes),None)
                 if remote is None and len(remotes)==1: remote=remotes[0]
                 if remote is None: raise ValueError('无法确定 Git remote: '+n)
                 url=self.exec('git','-C','apps/'+n,'remote','get-url',remote,capture=True).strip()
-                target=resolve_ref(url,target)
+                if target!='latest': target=resolve_ref(url,target)
                 plans[n]=(remote,target)
                 print(n+' 目标: '+target,flush=True)
         selected={}; pins={}
         if action in ('install','update'):
-            order,selected,pins=self.dependency_plan(names,available,installed,explicit,ref,action,plans)
-            names=[n for n in order if n in plans or n not in installed]
+            order,selected,pins=self.dependency_plan(names,available,installed,explicit,ref,action,plans,preview=preview)
+            changes={n for n in plans if n in pins and pins[n]!=heads[n]}
+            if action=='update' and not changes:
+                print('无需变更')
+                return
+            names=[n for n in order if n in changes or (n not in plans and n not in installed)]
+            for n in names:
+                print(f'{n} 目标提交: {pins.get(n,"复用本地源码")}，资源: {assets if n in plans else "app"}')
             print('依赖执行计划: '+ ' -> '.join(names),flush=True)
             if not names: print('无需变更'); return
+            if preview:
+                print('预检结束，未修改部署。')
+                return
+            for n in sorted(dirty_apps.intersection(names)):
+                choice=dirty
+                if choice=='ask':
+                    choice=input(n+' 输入 stash 保存修改后更新，其他输入取消: ').strip() if sys.stdin.isatty() else 'abort'
+                if choice not in ('stash','backup'): raise ValueError('取消更新: '+n)
         if action in ('remove','uninstall'):
             for other in available:
                 if other not in names and (action=='remove' or other in installed):
@@ -847,7 +942,7 @@ class Manager:
         if action in ('install','update') and any(n not in available for n in names):
             if '--skip-assets' not in self.bench('get-app','--help',capture=True):
                 raise ValueError('当前 Bench 不支持分阶段 get-app --skip-assets')
-        record=dict(action=action,environment_changed=False,git_changes={},apps=names,status='in_progress',site=self.c['site'],site_changed=False,installed_before=sorted(installed),revisions_before=self.revisions())
+        record=dict(action=action,selected=selected,pins=pins,environment_changed=False,git_changes={},apps=names,status='in_progress',site=self.c['site'],site_changed=False,installed_before=sorted(installed),revisions_before=self.revisions())
         self.operation_record(record,phase='preflight')
         with self.maintenance(record):
             for n in names:
@@ -858,19 +953,17 @@ class Manager:
                     if n not in available:
                         url,branch=CAT[n]; self.bench('get-app','--skip-assets','--branch',selected[n],url); available.append(n)
                         if self.exec('git','-C','apps/'+n,'rev-parse','HEAD',capture=True).strip()!=pins[n]: raise ValueError('远程版本已变化，请重新预检: '+n)
-                        self.operation_record(record,phase='assets')
-                        self.bench('build','--app',n)
+                        self.build_assets(record,n,assets)
                     elif n not in installed and n in available and n not in ('frappe','erpnext'):
                         self.bench(*requirements_args(helptext,n))
-                        self.operation_record(record,phase='assets')
-                        self.bench('build','--app',n)
+                        self.build_assets(record,n,assets)
                     if n not in installed:
                         self.operation_record(record,phase='site_install',site_changed=True)
                         self.site('install-app',n); installed.add(n)
                 elif action=='update':
                     remote,target=plans[n]
                     before=self.exec('git','-C','apps/'+n,'rev-parse','HEAD',capture=True).strip()
-                    if before!=record['revisions_before'][n]: raise ValueError('更新前版本已变化')
+                    if before!=record['revisions_before'][n] or before!=heads[n]: raise ValueError('更新前版本已变化')
                     self.operation_record(record,phase='fetch')
                     self.exec('git','-C','apps/'+n,'fetch',remote,target)
                     if self.exec('git','-C','apps/'+n,'rev-parse','FETCH_HEAD^{commit}',capture=True).strip()!=pins[n]: raise ValueError('远程版本已变化: '+n)
@@ -896,8 +989,7 @@ class Manager:
                     self.exec('git','-C','apps/'+n,'checkout','--detach',pins[n])
                     self.operation_record(record,phase='dependencies',environment_changed=True)
                     self.bench(*requirements_args(helptext,n))
-                    self.operation_record(record,phase='assets')
-                    self.bench('build','--app',n)
+                    self.build_assets(record,n,assets,before if n not in dirty_apps else None)
                 elif action=='uninstall':
                     self.operation_record(record,phase='uninstall',site_changed=True)
                     self.site('uninstall-app',n,'--yes')
@@ -1032,7 +1124,11 @@ def main():
     r=sub.add_parser('restore'); r.add_argument('folder'); r.add_argument('--dry-run',action='store_true'); sub.add_parser('verify-backup').add_argument('folder'); sub.add_parser('update').add_argument('--tag',default='')
     app=sub.add_parser('app'); actions=app.add_subparsers(dest='action',required=True)
     for action in ('install','update','uninstall','remove'):
-        q=actions.add_parser(action); q.add_argument('names',nargs='*'); q.add_argument('--ref','--tag','--branch',dest='ref'); q.add_argument('--dirty',choices=['ask','abort','stash','backup'],default='ask'); q.add_argument('--all',action='store_true'); q.add_argument('--latest',action='store_true',help='安装时自动选择兼容正式标签（默认）')
+        q=actions.add_parser(action); q.add_argument('names',nargs='*'); q.add_argument('--ref','--tag','--branch',dest='ref'); q.add_argument('--dirty',choices=['ask','abort','stash','backup'],default='ask'); q.add_argument('--all',action='store_true'); q.add_argument('--latest',action='store_true',help='自动选择兼容正式标签')
+        if action=='update':
+            q.add_argument('--dry-run',action='store_true',help='仅预检版本和依赖')
+        if action in ('update','install'):
+            q.add_argument('--assets',choices=('auto','app'),default='auto',help='自动判断或强制按 APP 构建')
     reg=actions.add_parser('registry').add_subparsers(dest='registry_action',required=True)
     reg.add_parser('list')
     add=reg.add_parser('add'); add.add_argument('name'); add.add_argument('url')
@@ -1050,7 +1146,7 @@ def main():
     os.umask(0o077)
     if a.cmd=='history': return history(root,a.limit)
     if a.cmd=='doctor': return doctor(root,a.lock_only)
-    if a.cmd=='restore' and a.dry_run:
+    if getattr(a,'dry_run',False):
         with operation_lock(root,a.lock_timeout,shared=True):
             return dispatch(root,a)
     readonly=a.cmd in ('status','list','available','version') or (
@@ -1083,14 +1179,18 @@ def dispatch(root,a):
     if a.cmd in ['start','stop','restart','status']: return m.dc(*{'start':['up','-d'],'stop':['stop'],'restart':['restart'],'status':['ps']}[a.cmd])
     if a.cmd=='app':
         names=a.names
-        if a.latest and (a.action!='install' or a.ref): raise ValueError('--latest 仅用于安装且不可与 --ref 同用')
-        if a.all and a.action=='update': names=[n for n,r in m.revisions().items() if not r.startswith('image:')]
+        if a.all and (a.action!='update' or names or a.ref): raise ValueError('--all 仅支持不指定 APP 和版本的更新')
+        if a.latest and (a.action not in ('install','update') or a.ref or any('@' in n for n in names)):
+            raise ValueError('--latest 仅用于安装或更新且不可同时指定版本')
+        if a.action=='update' and a.ref and len(names)!=1: raise ValueError('--ref 仅支持单个目标 APP')
+        if a.action=='update' and a.latest: a.ref='latest'
+        if a.all and a.action=='update': names=[n for n,r in m.revisions().items() if n!='frappe' and not r.startswith('image:')]
         if not names: raise ValueError('请指定 APP')
         if m.c['mode']!='persistent' and a.action in ('install','uninstall'):
-            if a.ref or a.latest or any('@' in n for n in names): raise ValueError('镜像模式不支持指定 APP 版本')
+            if a.ref or a.latest or getattr(a,'assets','auto')!='auto' or any('@' in n for n in names): raise ValueError('镜像模式不支持指定 APP 版本')
             return m.image_app(a.action,names)
         if a.action=='install': names=normalize_install_sources(root,names)
-        return m.dynamic(a.action,names,a.ref,a.dirty)
+        return m.dynamic(a.action,names,a.ref,a.dirty,getattr(a,'dry_run',False),getattr(a,'assets','auto'))
     if a.cmd=='recover': return m.recover()
     if a.cmd=='migrate':
         m.app_site()
@@ -1099,7 +1199,7 @@ def dispatch(root,a):
     if a.cmd=='backup': return m.backup()
     if a.cmd=='restore': return m.restore(a.folder,a.dry_run)
     if a.cmd=='update':
-        if m.c['mode']=='persistent': return m.dynamic('update',[n for n,r in m.revisions().items() if not r.startswith('image:')])
+        if m.c['mode']=='persistent': return m.dynamic('update',[n for n,r in m.revisions().items() if n!='frappe' and not r.startswith('image:')])
         return m.update(a.tag)
     if a.cmd=='list': return m.site('list-apps')
     if a.cmd=='available': return m.dc('exec','-T','backend','ls','apps')

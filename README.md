@@ -1,6 +1,39 @@
-# Frappe Docker Manager v0.2.15-alpha
+# Frappe Docker Manager v0.2.16-alpha
 
 中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+
+## v0.2.16-alpha 测试指南
+
+以下命令用于单站点 persistent 部署。升级现有 CLI 只需在解压后的源码目录执行 `sh install.sh`。请先在隔离测试环境验证。
+
+### 先检查版本和依赖
+
+```sh
+fdm --version
+fdm doctor
+fdm version
+fdm app update crm --dry-run
+fdm app update --all --latest --dry-run
+fdm app update hrms@version-16 crm@v16.10.0 --dry-run
+```
+
+预检读取 Bench 版本、Git HEAD、工作区和远端元数据，输出候选标签、跳过原因、目标提交、执行顺序及构建策略。它会联网并在主机临时目录读取源码，不进入维护模式，不登记仓库，不 stash、安装、构建或迁移。预检不会锁定后续执行的版本，实际更新会重新解析。未指定版本的预检默认选择最新兼容正式标签，实际更新请明确使用 `--latest`，或按原有交互选择版本。
+
+- 使用各 APP 实际 Git remote，按数字顺序筛选高于当前版本的 X.Y.Z 或 vX.Y.Z 标签。检查源码版本、Frappe 及递归 APP 约束，并核对已安装 APP 对目标版本的要求。批量选择按依赖回溯，最多尝试 100 次。候选均不兼容时可保留当前版，批量更新可能只更新部分 APP。当前版本无法解析、仓库没有正式标签时请指定已核实的分支或标签。显式指定版本允许切换到旧提交，请先核实数据库兼容性。
+- 仅处理可通过 Git 更新的 APP。批量更新排除镜像预装源码及 Frappe 核心。若第三方 APP 只有 main 分支，可单独预检 `fdm app update frappe_translation --ref main --dry-run`。同一提交直接跳过，不触发备份、迁移或 stash。
+- 兼容性依据静态声明及 Bench 版本。未声明的运行时要求、动态 Hooks、Node 依赖和数据库迁移仍需实测。预检不验证安装期间的网络、磁盘空间或构建结果。
+
+### 在测试站点更新
+
+```sh
+fdm app update crm --latest --dirty abort
+fdm doctor
+fdm history --limit 10
+```
+
+如有本地修改，先检查差异，确定要保留时可用 `--dirty stash`。成功更新后不自动应用 stash。更新前会备份，切换时再次核对 Git 提交。
+
+默认 `--assets auto`。新下载的 APP、带暂存修改的更新、前端文件变动、资源删除、构建配置变动及无法判定的差异均按 APP 构建。干净更新只改普通 Python 或根目录指定说明文件时，若没有 public 目录或资源链接指向正确目录，可跳过构建。hooks.py、setup.py、build.py 仍触发构建。预检显示策略，实际决定在切换后写入 operation.json 的 asset_plan。自定义构建依赖 Python 生成内容时，请使用 `fdm app update crm --latest --assets app` 强制对有变更的 APP 构建。更新后验证登录、CRM 页面、CSS/JS 加载及后台任务。
 
 ## v0.2.15-alpha 运行检查
 
@@ -216,7 +249,7 @@ v0.2.12 的安装恢复规则仍适用，更新恢复范围见上文。旧版失
 
 ## 测试与限制
 
-`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Docker 集成测试、完整环境回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。GitHub 尚未发布。
+`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Docker 集成测试、完整环境回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。开发版本提交至 GitHub main，正式生产版尚未发布。
 
 ### v0.2.13-alpha：备份恢复安全修复
 
