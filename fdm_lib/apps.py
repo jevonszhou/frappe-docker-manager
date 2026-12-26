@@ -213,7 +213,45 @@ def remote_metadata(url, ref, name):
         return sha, declared_dependencies(py,hooks), version
 
 
+# Frappe 16.68 still dispatches ERPNext SQLite search hooks while saving
+# Installed Applications after dropping Item. Limit the workaround to this
+# one uninstall process. Keep normal locking, dependencies, backups and hooks.
+REMOVE_ERPNEXT="""import os, sys
+os.chdir('sites')
+import frappe
+from frappe.installer import remove_app
+from frappe.utils.synchronization import filelock
+from frappe.search import sqlite_search
+
+def remaining_indexes():
+    classes = original()
+    if not frappe.flags.in_uninstall:
+        return classes
+    return [cls for cls in classes if not cls.__module__.startswith('erpnext.')]
+
+try:
+    frappe.init(site=sys.argv[1])
+    frappe.connect()
+    with filelock('uninstall_app'):
+        original = sqlite_search.get_search_classes
+        sqlite_search.get_search_classes = remaining_indexes
+        try:
+            remove_app(app_name='erpnext', yes=True)
+        finally:
+            sqlite_search.get_search_classes = original
+finally:
+    frappe.destroy()
+"""
+
+
 class AppManager:
+    def uninstall_site_app(self,n):
+        if n=='erpnext' and self.c.get('image')=='frappe/erpnext' and self.c.get('tag') in ('v16.64.0','v16.64.1'):
+            self.exec('env/bin/python','-c',REMOVE_ERPNEXT,self.c['site'])
+            if n in self.installed_apps(): raise ValueError('ERPNext 未卸载，请检查站点依赖')
+        else:
+            self.site('uninstall-app',n,'--yes')
+
     def local_metadata(self,n):
         def read(path):
             return self.exec('sh','-c','if test -f "$1"; then cat "$1"; fi','sh','apps/'+n+'/'+path,capture=True)
@@ -341,7 +379,7 @@ class AppManager:
             for n in names:
                 self.operation_record(record,phase=action,current_app=n,site_changed=True)
                 if action=='install': self.site('install-app',n)
-                else: self.site('uninstall-app',n,'--yes')
+                else: self.uninstall_site_app(n)
     def build_assets(self,record,name,policy,before=None):
         scope='app'
         if policy=='auto' and before:
@@ -482,7 +520,7 @@ class AppManager:
                     self.build_assets(record,n,assets,before if n not in dirty_apps else None)
                 elif action=='uninstall':
                     self.operation_record(record,phase='uninstall',site_changed=True)
-                    self.site('uninstall-app',n,'--yes')
+                    self.uninstall_site_app(n)
                 elif action=='remove':
                     self.operation_record(record,phase='remove',environment_changed=True)
                     self.bench('remove-app',n)

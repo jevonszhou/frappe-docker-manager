@@ -113,6 +113,16 @@ class SiteTests(unittest.TestCase):
             m.scoped_app('install',['hrms'])
         self.assertEqual(m.site.call_args_list,[call('install-app','erpnext'),call('install-app','hrms'),call('migrate')])
 
+    def test_scoped_erpnext_uninstall(self):
+        self.m.scope('b.local',self.names)
+        self.m.uninstall_site_app('erpnext')
+        cmd=self.m.exec.call_args.args
+        self.assertEqual(cmd[-1],'b.local')
+        self.assertIn("filelock('uninstall_app')",cmd[2])
+        self.assertNotIn('force=True',cmd[2])
+        self.m.installed_apps.return_value.append('erpnext')
+        with self.assertRaises(ValueError): self.m.uninstall_site_app('erpnext')
+
     def test_reverse_dependency(self):
         m=self.m
         m.bench=Mock(return_value='frappe 16\ncrm 16\nerpnext 16')

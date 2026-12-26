@@ -147,7 +147,7 @@ class Sites:
         with self.site_guard(dict(action='site_'+action,site=name,apps=plan)):
             for n in plan:
                 if action=='install': self.site('install-app',n)
-                else: self.site('uninstall-app',n,'--yes')
+                else: self.uninstall_site_app(n)
             self.site('migrate')
             expected=installed.union(plan) if action=='install' else installed.difference(plan)
             if set(self.installed_apps())!=expected: raise ValueError('站点 APP 结果不符')
