@@ -262,3 +262,15 @@ class CoreTests(unittest.TestCase):
         mounts=[v for c in self.run_mock.call_args_list for v in c.args if isinstance(v,str) and 'type=volume,src=old' in v]
         self.assertEqual(len(mounts),2)
         self.assertTrue(all(m.endswith(',readonly') for m in mounts))
+
+    def test_official_assets_do_not_rebuild(self):
+        plan=dict(self.plan,extras=[],target={'frappe':'16.68.0','erpnext':'16.64.1'})
+        def result(*args,**kw):
+            if args[-1]=='version': return 'frappe 16.68.0\nerpnext 16.64.1'
+            if 'echo baked' in args[-1]: return 'baked\n'
+            return ''
+        self.run_mock.side_effect=result
+        self.m.stage_bench(plan,'43')
+        commands=[c.args for c in self.run_mock.call_args_list]
+        self.assertTrue(any(cmd[-3:]==('-a','assets','sites/assets') for cmd in commands))
+        self.assertFalse(any(cmd[-1]=='build' for cmd in commands))

@@ -28,7 +28,9 @@ for n in ('frappe','erpnext'):
 print(json.dumps(out))
 """
 
-COPY_APPS="""import pathlib, shutil, sys
+COPY_APPS="""import pathlib, shutil, sys, json
+# Temporary sites volume only. Vite imports this key even during offline builds.
+pathlib.Path('sites/common_site_config.json').write_text(json.dumps({'socketio_port':9000}))
 for n in sys.argv[1:]:
     src=pathlib.Path('/fdm-old/apps')/n
     if src.is_symlink() or not src.is_dir(): raise RuntimeError('Invalid app source')
@@ -225,7 +227,12 @@ class CoreManager:
                 if stage('git','-C','apps/'+app,'rev-parse','HEAD',capture=True).strip()!=plan['revisions'][app]:
                     raise ValueError('第三方 APP 提交不匹配: '+app)
         stage('uv','pip','check','--python',BENCH+'/env/bin/python')
-        stage('bench','build')
+        # Official images already ship matching compiled assets. Keep them
+        # when there are no additional apps, including on subsequent starts.
+        if not plan['extras'] and stage('sh','-c','test -s assets/assets.json && echo baked || true',capture=True).strip()=='baked':
+            stage('cp','-a','assets','sites/assets')
+        else:
+            stage('bench','build')
         versions=version_map(stage('bench','version',capture=True))
         if versions!=plan['target']: raise ValueError('暂存 Bench 实际版本与计划不符')
         return bench,sites

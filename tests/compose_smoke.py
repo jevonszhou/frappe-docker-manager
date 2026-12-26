@@ -55,7 +55,7 @@ class PersistentVolumeSmoke(unittest.TestCase):
             (root/'bench').write_text("""#!/bin/sh
 set -eu
 case "$1" in
-  build) mkdir -p sites/assets; echo fresh > sites/assets/build ;;
+  build) grep -q socketio_port sites/common_site_config.json; mkdir -p sites/assets; echo fresh > sites/assets/build ;;
   version) printf 'frappe 16.2.0\\nerpnext 16.1.0\\n' ;;
   --version) echo 5.32.0 ;;
   *) exit 2 ;;
