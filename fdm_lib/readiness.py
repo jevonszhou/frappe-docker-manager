@@ -1,5 +1,4 @@
 """Read-only release checks. No writes to the deployment or to live sites."""
-import json
 import subprocess
 import time
 from contextlib import redirect_stdout
@@ -7,11 +6,11 @@ from io import StringIO
 
 from .backups import backup_folders, backup_root, read_manifest, resolve_backup
 from .base import SERVICES
-from .runtime import recovery_required
+from .runtime import unresolved
 
 
-def check_backup(manager,hours):
-    base=backup_root(manager)
+def check_backup(manager,hours,base=None):
+    if base is None: base=backup_root(manager)
     for path in backup_folders(base):
         folder=resolve_backup(base,path.name)
         manifest=read_manifest(folder)
@@ -33,12 +32,8 @@ def readiness(manager,hours=24):
     issues=[]
     if (root/'pending.json').exists():
         issues.append('存在中断操作')
-    last=root/'operation.json'
-    if last.exists():
-        record=json.loads(last.read_text())
-        if (recovery_required(record) or record.get('manual_check') or
-                record.get('status') in ('in_progress','recovering','failed')):
-            issues.append('最近操作需要核查 '+str(record.get('id','')))
+    for record in unresolved(root):
+        issues.append('待核查操作 '+record['id']+' '+record.get('site',''))
     issues.extend(manager.health(SERVICES))
     names=manager.site_names()
     if manager.primary_site not in names or manager.selected() not in names:

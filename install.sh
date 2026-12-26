@@ -20,8 +20,8 @@ with open(sys.argv[1], 'wb') as stream:
     with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for path in [pathlib.Path('fdm.py'), *sorted(pathlib.Path('fdm_lib').glob('*.py'))]:
             compile(path.read_bytes(), str(path), 'exec')
-            archive.write(path, path.as_posix())
-        archive.writestr('__main__.py', 'import runpy\nrunpy.run_module("fdm", run_name="__main__")\n')
+            archive.writestr(zipfile.ZipInfo(path.as_posix()), path.read_bytes())
+        archive.writestr(zipfile.ZipInfo('__main__.py'), 'import runpy\nrunpy.run_module("fdm", run_name="__main__")\n')
 PY
 chmod 755 "$tmp"
 "$tmp" --version

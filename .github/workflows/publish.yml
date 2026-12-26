@@ -1,0 +1,62 @@
+name: Publish
+on:
+  push:
+    branches: ['publish/v*']
+permissions:
+  contents: write
+  packages: write
+  actions: read
+concurrency: fdm-publish
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Require tested main and matching stable version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME#publish/}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(python3 fdm.py --version)" = "Frappe Docker Manager ${tag#v}"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" --jq '.workflow_runs[].head_branch' | grep -Fx -e main -e "release/$tag"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "ZIP=frappe-docker-manager-$tag.zip" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Verify release ZIP and container
+        run: |
+          git archive --format=zip --prefix="${ZIP%.zip}/" --output="$ZIP" "$GITHUB_SHA"
+          sha256sum "$ZIP" | tee "$ZIP.sha256"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/${ZIP%.zip}"
+          export HOME="$RUNNER_TEMP/home"
+          sh install.sh
+          docker build --label org.opencontainers.image.version="${TAG#v}" --label org.opencontainers.image.revision="$GITHUB_SHA" -t "$IMAGE:${TAG#v}" .
+          docker run --rm "$IMAGE:${TAG#v}"
+          docker run --rm --entrypoint cat "$IMAGE:${TAG#v}" /usr/local/bin/fdm > "$RUNNER_TEMP/client"
+          cmp "$RUNNER_TEMP/client" "$HOME/.local/bin/fdm"
+      - name: Publish and check package and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref="$IMAGE:${TAG#v}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$ref"
+          docker pull "$ref"
+          docker tag "$ref" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
+          docker pull "$IMAGE:latest"
+          test "$(docker inspect -f '{{.Id}}' "$ref")" = "$(docker inspect -f '{{.Id}}' "$IMAGE:latest")"
+          docker run --rm "$ref"
+          awk '/^## / { if (++n==2) exit } n==1' CHANGELOG.md > "$RUNNER_TEMP/notes"
+          printf '\nGitHub Packages · `%s`\n\n`sha256sum -c %s.sha256`\n' "$ref" "$ZIP" >> "$RUNNER_TEMP/notes"
+          gh release create "$TAG" "$ZIP" "$ZIP.sha256" --target "$GITHUB_SHA" --title "Frappe Docker Manager $TAG" --notes-file "$RUNNER_TEMP/notes" --latest
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release download "$TAG" -D "$RUNNER_TEMP/download" -p "$ZIP" -p "$ZIP.sha256"
+          cmp "$ZIP" "$RUNNER_TEMP/download/$ZIP"
+          cd "$RUNNER_TEMP/download"
+          sha256sum -c "$ZIP.sha256"

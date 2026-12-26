@@ -13,6 +13,8 @@ from fdm_lib.base import (
 )
 from fdm_lib.runtime import (
     interrupted,
+    unresolved,
+    is_site_operation,
     operation_by_id,
     recovery_required,
     service_issues,
@@ -41,8 +43,20 @@ class RecoveryManager:
         key=str(record['id'])
         if not re.fullmatch('[0-9]+',key): raise ValueError('操作编号无效')
         data=json.dumps(record,indent=2)
+        latest=self.root/'operation.json'
+        scoped=is_site_operation(record)
+        directory=self.root/'site-recovery'
+        if directory.is_symlink(): raise ValueError('站点保护目录异常')
+        ticket=directory/(key+'.json')
+        previous=json.loads(latest.read_text()) if latest.exists() else {}
+        pinned=recovery_required(previous) and previous.get('id')!=key
+        if scoped and recovery_required(record):
+            directory.mkdir(mode=0o700,exist_ok=True)
+            write(ticket,data)
         write(history/(key+'.json'),data)
-        write(self.root/'operation.json',data)
+        # Preserve an unresolved pointer even when another site succeeds.
+        if not (scoped and pinned): write(latest,data)
+        if scoped and not recovery_required(record): ticket.unlink(missing_ok=True)
 
     def health(self, required):
         return service_issues(self.dc('ps','--all','--format','json',capture=True),required)
@@ -267,7 +281,34 @@ class RecoveryManager:
                 if record['running_before']: self.dc('stop',*record['running_before'])
             raise
         print('已尝试恢复原有服务，请验证网页和静态资源。',flush=True)
+    def resolve_site(self,name,key,dry_run):
+        matches=[r for r in unresolved(self.root) if r.get('site')==name and
+                 (is_site_operation(r))]
+        if not matches: raise ValueError('该站点没有独立待核查操作')
+        for item in matches: print(name,item['id'],item.get('phase'),item.get('checkpoint',''))
+        if not key and dry_run: return
+        record=next((r for r in matches if r['id']==key),None)
+        if not record: raise ValueError('请核查后用 --resolve 指定匹配的站点操作编号')
+        names=self.site_names()
+        self.independent(names)
+        if name in names:
+            self.scope(name,names)
+            if 'frappe' not in self.installed_apps(): raise ValueError('无法确认站点 APP')
+        elif record['action'] not in ('site_delete','site_create','site_import','site_clone'):
+            raise ValueError('站点不存在')
+        if dry_run: return
+        phrase='RESOLVED '+name+' '+key
+        if input('仅在人工核实数据、附件及任务状态后输入 '+phrase+': ')!=phrase:
+            raise ValueError('取消确认')
+        self.operation_record(record,status='resolved',manual_check=False,phase='manual_resolution')
+        print('已解除操作保护，未更改维护、调度或邮件状态')
+
     def recover(self,dry_run=False,resolve=None):
+        pending=unresolved(self.root)
+        if pending and all(is_site_operation(r) for r in pending):
+            for r in pending: print(r['site'],r['id'],r.get('phase'))
+            if dry_run and not resolve: return
+            raise ValueError('请使用 fdm --site NAME recover --resolve ID')
         path=self.root/'operation.json'
         if not path.exists(): raise ValueError('无操作记录')
         record=json.loads(path.read_text())

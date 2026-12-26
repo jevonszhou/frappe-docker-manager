@@ -23,6 +23,9 @@ def site_parser(sub):
     actions.add_parser('list')
     for action in ('use','create','delete','activate','clone','export','import','domains'):
         p=actions.add_parser(action)
+        if action=='activate':
+            p.add_argument('--resume-scheduler',action='store_true')
+            p.add_argument('--enable-email',action='store_true')
         if action in ('export','import'): p.add_argument('archive',type=Path)
         if action=='domains': p.add_argument('mode',choices=('enable','disable','show'))
         elif action!='export': p.add_argument('target',type=site_name)
@@ -94,6 +97,7 @@ class Sites:
         self.independent(names)
         cfg=self.site_config(name)
         before={k:cfg.get(k,0) for k in ('maintenance_mode','pause_scheduler')}
+        record.update(site_scoped=True)
         self.operation_record(record,status='in_progress',phase='site_pause',before=before)
         try:
             self.patch_site(maintenance_mode=1,pause_scheduler=1)
@@ -101,8 +105,13 @@ class Sites:
             self.operation_record(record,phase='site_write',checkpoint=str(checkpoint))
             yield
             if record['action']!='site_delete': self.patch_site(**before)
-        except BaseException:
+        except BaseException as exc:
+            from .runtime import interrupted
             self.operation_record(record,status='failed',manual_check=True)
+            if not interrupted(exc) and not record.get('action')=='site_delete':
+                try: self.patch_site(maintenance_mode=1,pause_scheduler=1)
+                except Exception as isolation:
+                    self.operation_record(record,isolation_error=type(isolation).__name__)
             print('站点操作失败，请核查维护状态、检查点和任务后再启用:',name)
             raise
         self.operation_record(record,status='completed',phase='done')
@@ -194,7 +203,14 @@ class Sites:
             if action!='import': self.scope(a.site or self.selected(),names)
             return transfer(self,a)
         if action=='create':
-            if not a.dry_run: self.new_site(target)
+            if not a.dry_run:
+                record=dict(action='site_create',site=target)
+                self.operation_record(record,status='in_progress',phase='new_site')
+                try: self.new_site(target)
+                except BaseException:
+                    self.operation_record(record,status='failed',manual_check=True)
+                    raise
+                self.operation_record(record,status='completed',phase='done')
             return
         selected=self.selected()
         self.scope(target,names)
@@ -206,7 +222,10 @@ class Sites:
             if not a.dry_run:
                 confirm('ACTIVATE '+target)
                 self.site('list-apps',capture=True)
-                self.patch_site(maintenance_mode=0,pause_scheduler=0,mute_emails=0)
+                changes={'maintenance_mode':0}
+                if getattr(a,'resume_scheduler',False): changes['pause_scheduler']=0
+                if getattr(a,'enable_email',False): changes['mute_emails']=0
+                self.patch_site(**changes)
             return
         if target in (self.primary_site,selected) or len(names)<2:
             raise ValueError('禁止删除主站、当前或最后一个站点')

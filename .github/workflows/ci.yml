@@ -1,5 +1,9 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore: ['publish/**']
+    tags-ignore: ['**']
+  pull_request:
 permissions:
   contents: read
 jobs:
@@ -27,6 +31,15 @@ jobs:
           "$HOME/.local/bin/fdm" core upgrade --help
           "$HOME/.local/bin/fdm" doctor --lock-only
           "$HOME/.local/bin/fdm" app registry list
+      - name: Compare packaged and installed CLI
+        if: matrix.python == '3.12'
+        run: |
+          docker build -t fdm-check .
+          docker run --rm fdm-check
+          docker run --rm --entrypoint cat fdm-check /usr/local/bin/fdm > "$RUNNER_TEMP/fdm"
+          export HOME="$(mktemp -d)"
+          sh install.sh
+          cmp "$RUNNER_TEMP/fdm" "$HOME/.local/bin/fdm"
       - name: Compose service lifecycle
         if: matrix.python == '3.12'
         run: python -m unittest discover -s tests -p compose_smoke.py -v

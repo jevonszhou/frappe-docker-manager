@@ -1,3 +1,4 @@
+import subprocess
 import shutil
 import gzip
 import tarfile
@@ -143,7 +144,7 @@ def prune_backups(manager, keep, days, apply=False, offsite=None):
     # Only fully verified ordinary v3 batches are managed. Never recursively delete.
     if not keep or keep<1 or days<0: raise ValueError('至少保留一个备份，天数不能为负')
     base=backup_root(manager)
-    remote=target_directory(manager,offsite)[0] if offsite else None
+    remote,target_token=target_directory(manager,offsite) if offsite else (None,None)
     cutoff=time.time_ns()-days*86400*10**9
     eligible=[]
     for folder in backup_folders(base):
@@ -153,6 +154,15 @@ def prune_backups(manager, keep, days, apply=False, offsite=None):
         if m.get('kind')=='checkpoint': continue
         verify_backup(folder)
         eligible.append((folder,m))
+    # Do not count an incompatible new ordinary backup as a replacement for
+    # the last usable point. Preflight before planning AND before deletion.
+    def protect_latest():
+        if not eligible: return
+        latest,reference=eligible[0]
+        if resolve_backup(base,latest.name)!=latest or read_manifest(latest)!=reference:
+            raise ValueError('保护批次已变化')
+        manager.restore(latest,dry_run=True)
+    protect_latest()
     candidates=[]
     for folder,m in eligible[keep:]:
         if int(folder.name.rsplit('-',1)[1])>=cutoff: continue
@@ -168,7 +178,12 @@ def prune_backups(manager, keep, days, apply=False, offsite=None):
         print('删除' if apply else '预览删除',folder.name)
         if not apply: continue
         resolve_backup(base,folder.name)
-        if read_manifest(folder)!=m: raise ValueError('清单已变更')
+        protect_latest()
+        if verify_backup(folder)[0]!=m: raise ValueError('清单已变更')
+        if remote:
+            active,token=target_directory(manager,offsite,expected=target_token)
+            if active!=remote or verify_backup(resolve_backup(active,folder.name))[0]!=m:
+                raise ValueError('异地副本已变化')
         # Hide the batch before removing individual files so interruption cannot
         # leave a visible half-deleted restore point.
         retired=base/('.pruning-'+folder.name)
@@ -228,6 +243,15 @@ def positive(value):
 def backup_parser(sub):
     parser=sub.add_parser('backup',help='创建或管理站点备份')
     actions=parser.add_subparsers(dest='task')
+    verify=actions.add_parser('verify',help='离线校验完整性，--deep 同时预检当前站点恢复条件')
+    choice=verify.add_mutually_exclusive_group()
+    choice.add_argument('folder',nargs='?')
+    choice.add_argument('--all',action='store_true')
+    verify.add_argument('--deep',action='store_true')
+    verify.add_argument('--from-dir')
+    health=actions.add_parser('health',help='检查最近普通完整备份时效及恢复条件')
+    health.add_argument('--max-age-hours',type=positive,default=24)
+    health.add_argument('--from-dir')
     listing=actions.add_parser('list')
     listing.add_argument('--verify',action='store_true')
     listing.add_argument('--from-dir')
@@ -312,6 +336,31 @@ def schedule_backup(manager,a):
 def manage_backup(manager,a):
     task=a.task or 'run'
     base=backup_root(manager)
+    if task in ('verify','health'):
+        if a.from_dir: base=target_directory(manager,a.from_dir)[0]
+        if task=='health':
+            from .readiness import check_backup
+            try:
+                batch=check_backup(manager,a.max_age_hours,base)
+                print('备份健康检查通过',manager.c['site'],batch,'时限(小时)',a.max_age_hours)
+                return 0
+            except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as error:
+                print('备份健康检查失败',manager.c['site'],str(error) if isinstance(error,ValueError) else type(error).__name__)
+                return 1
+        folders=backup_folders(base) if a.all else [resolve_backup(base,a.folder or 'latest')]
+        if not folders: raise ValueError('没有备份')
+        failed=0
+        for item in folders:
+            try:
+                folder=resolve_backup(base,item.name)
+                if a.deep: manager.restore(folder,dry_run=True)
+                elif verify_backup(folder)[0]['site']!=manager.c['site']: raise ValueError('站点不匹配')
+                print(item.name,'恢复预检通过' if a.deep else '离线完整性通过')
+            except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as error:
+                failed+=1
+                print(item.name,'失败',str(error) if isinstance(error,ValueError) else type(error).__name__)
+        print('共',len(folders),'失败',failed)
+        return int(bool(failed))
     if task in ('show','list'):
         if a.from_dir: base=target_directory(manager,a.from_dir)[0]
         if task=='show':
@@ -372,6 +421,7 @@ def verify_backup(folder):
                         with archive.extractfile(member) as f:
                             while f.read(1048576): pass
     except (OSError,EOFError,tarfile.TarError) as e: raise ValueError('备份归档损坏') from e
+    if m.get('schema_version')==3: check_site_archives(folder,m,roles)
     return m,batch,roles
 
 
@@ -379,11 +429,14 @@ def check_site_archives(folder,manifest,roles):
     # Bench v16 strips two path components when unpacking into the target site.
     for role,area in (('public_files','public'),('private_files','private')):
         with tarfile.open(folder/roles[role],'r:') as archive:
+            found=False
             for member in archive:
+                found=True
                 parts=member.name.split('/')
                 if (parts[:2] not in (['.',manifest['site']],['sites',manifest['site']]) or
                         parts[2:4]!=[area,'files'] or '..' in parts or not (member.isfile() or member.isdir())):
                     raise ValueError('附件路径不符合站点和公开/私有目录: '+role)
+            if not found: raise ValueError('空附件归档: '+role)
 
 
 class BackupManager:
@@ -432,7 +485,6 @@ class BackupManager:
             if m.get('schema_version')!=3: raise ValueError('多站点恢复需要 V3 完整备份')
             self.independent(self.site_names())
         else: self.app_site()
-        if m.get('schema_version')==3: check_site_archives(folder,m,roles)
         self.check_restore_keys(folder,roles)
         if dry_run:
             print('恢复预检通过，未执行写入。')

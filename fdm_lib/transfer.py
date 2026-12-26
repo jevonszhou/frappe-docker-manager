@@ -6,7 +6,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from .backups import check_site_archives, verify_backup
+from .backups import verify_backup
 from .base import digest, write
 from .sites import confirm, site_name
 
@@ -69,7 +69,6 @@ def provision(m,folder,target,dry,action):
     if (manifest.get('schema_version')!=3 or manifest['mode']!=m.c['mode'] or
             manifest['image']!=m.c['image']+':'+m.c['tag']):
         raise ValueError('需要 V3 完整备份且镜像和部署模式一致')
-    check_site_archives(folder,manifest,roles)
     apps=load(folder/'installed-apps.json')
     pins=revisions(m,apps)
     if action=='import' and manifest.get('transfer_v1')!=pins:

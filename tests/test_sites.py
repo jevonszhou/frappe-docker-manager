@@ -100,7 +100,7 @@ class SiteTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 with self.m.site_guard(dict(action='site_migrate',site='frappe.local')):
                     raise RuntimeError()
-            flags.assert_called_once_with(maintenance_mode=1,pause_scheduler=1)
+            self.assertEqual(flags.call_args_list,[call(maintenance_mode=1,pause_scheduler=1)]*2)
             self.assertEqual(json.loads((self.f.root/'operation.json').read_text())['status'],'failed')
 
     def test_local_install(self):

@@ -113,6 +113,9 @@ def exercise(m,scenario):
     target_directory(m,remote,initialize=True)
     replica=copy_backup(m,folder,remote)
     manifest,_,roles=verify_backup(folder)
+    for args in (['verify','latest','--deep'],['health']):
+        subprocess.run([sys.executable,str(Path(__file__).resolve().parents[1]/'fdm.py'),
+                        '--root',str(m.root),'backup',*args],check=True)
     (folder/roles['database']).write_bytes(b'fault')
     rejected(m.restore,folder,True)
     m.site('execute','frappe.db.set_default','--args','["fdm_probe","changed"]')
@@ -131,6 +134,18 @@ def exercise(m,scenario):
     rejected(m.core_upgrade,NEW,True)
     check(m.site_config(COPY)['maintenance_mode']==1,'clone exposed')
     m.domains('enable',False)
+    from fdm_lib.runtime import guard_mutation
+    record=dict(action='site_migrate',site=COPY)
+    try:
+        with m.site_guard(record):
+            raise RuntimeError('simulated migration failure')
+    except RuntimeError as exc:
+        if str(exc)!='simulated migration failure': raise
+    rejected(guard_mutation,m.root,argparse.Namespace(cmd='start'))
+    with patch('builtins.input',return_value='RESOLVED '+COPY+' '+record['id']):
+        m.resolve_site(COPY,record['id'],False)
+    guard_mutation(m.root,argparse.Namespace(cmd='start'))
+    check(m.site_config(COPY)['pause_scheduler']==1,'scheduler resumed')
     m.patch_site(maintenance_mode=0)
     verify(m)
     m.site('execute','frappe.db.set_default','--args','["fdm_probe","isolated"]')

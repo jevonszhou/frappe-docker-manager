@@ -31,6 +31,7 @@ from fdm_lib.runtime import (
     command_timeout,
     event_limit,
     guard_mutation,
+    unresolved,
     history,
     interrupted,
     lock_holders,
@@ -98,7 +99,7 @@ from fdm_lib.deployment import (
 
 from fdm_lib.sites import site_parser, site_name
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -171,6 +172,9 @@ def doctor(root, lock_only=False):
                     failed=True
                     print('APP 维护保护中，请执行 fdm recover --dry-run')
                 failed |= record.get('status') in ('in_progress','recovering') or bool(record.get('manual_check'))
+            for item in unresolved(root):
+                failed=True
+                print('待解决操作',item.get('site',''),item['id'],item.get('phase'))
             m=Manager(root)
             if not m.c:
                 print('尚未初始化')
@@ -252,7 +256,7 @@ def main():
     su=sub.add_parser('self-update',help='从 GitHub 更新工具'); su.add_argument('--yes',action='store_true')
     a=p.parse_args()
     a.site_app=a.cmd in ('app-install','app-uninstall') or (a.cmd=='app' and a.action in ('install','uninstall'))
-    if a.site and not (a.site_app or a.cmd in ('backup','restore','list','migrate') or
+    if a.site and not (a.site_app or a.cmd in ('backup','restore','list','migrate','recover') or
                        (a.cmd=='site' and a.action in ('clone','export'))):
         p.error('此操作不能指定 --site')
     base.COMMAND_TIMEOUT=a.command_timeout
@@ -274,7 +278,7 @@ def main():
     if getattr(a,'dry_run',False):
         with operation_lock(root,a.lock_timeout,shared=True):
             return dispatch(root,a)
-    if a.cmd=='backup' and (a.task in ('status','list','show') or (a.task=='prune' and not a.apply)):
+    if a.cmd=='backup' and (a.task in ('status','list','show','health','verify') or (a.task=='prune' and not a.apply)):
         with operation_lock(root,a.lock_timeout,shared=True):
             return dispatch(root,a)
     readonly=(a.cmd=='site' and (a.action=='list' or (a.action=='domains' and a.mode=='show'))) or (a.cmd=='core' and a.action=='status') or a.cmd in ('status','list','available','version') or (
@@ -310,14 +314,20 @@ def dispatch(root,a):
     if a.cmd=='config': return migrate(m,a.dry_run)
     if getattr(a,'write_deployment',False) and m.state.exists():
         migrate(m)
+    if a.cmd=='recover' and getattr(a,'site',None):
+        return m.resolve_site(a.site,a.resolve,a.dry_run)
     if a.cmd=='site': return m.manage_sites(a)
     if getattr(a,'site_app',False) or a.cmd in ('list','backup','restore','migrate'):
         chosen=getattr(a,'site',None) or (m.c['site'] if getattr(a,'scheduled_target',None) else m.selected())
-        if a.cmd=='backup' and a.task in ('list','show','status','unschedule','copy','prune','init-target'):
+        if a.cmd=='backup' and (a.task in ('list','show','status','unschedule','copy','init-target') or
+                                (a.task=='verify' and not a.deep)):
             m.c=dict(m.c,site=site_name(chosen))
-        elif a.cmd!='backup' or chosen!=m.c['site'] or getattr(a,'site',None):
+        elif a.cmd!='backup' or chosen!=m.c['site'] or getattr(a,'site',None) or a.task in ('prune','health','verify') or getattr(a,'keep',None):
             names=m.site_names()
             m.scope(chosen,names)
+            if (not m.multi and a.cmd!='backup' and getattr(a,'write_deployment',False)
+                    and unresolved(root)):
+                raise ValueError('仍有站点待核查，禁止退回单站点共享维护流程')
             print('目标站点:',chosen)
             if m.multi and getattr(a,'site_app',False):
                 if (getattr(a,'ref',None) or getattr(a,'latest',False) or getattr(a,'all',False)

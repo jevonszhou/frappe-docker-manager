@@ -177,19 +177,53 @@ def site_write_started(record):
 
 
 def recovery_required(record):
-    return (record.get('action') in ('update','rollback','core_upgrade','core_rollback') and
-            (record.get('manual_check') or record.get('status') in ('in_progress','recovering') or
-             (record.get('status')=='failed' and site_write_started(record))))
+    if record.get('manual_check') or record.get('status') in ('in_progress','recovering'):
+        return True
+    return (record.get('status')=='failed' and
+            (site_write_started(record) or record.get('environment_changed') or record.get('switch_started')))
+
+
+def is_site_operation(record):
+    action=record.get('action','')
+    return (record.get('site_scoped') or action.startswith('site_') or
+            (action=='restore' and 'before' in record))
+
+
+def unresolved(root):
+    # The last global operation also covers v1.0.0 failures before site journals existed.
+    pending={}
+    latest=root/'operation.json'
+    directory=root/'site-recovery'
+    if directory.is_symlink(): raise ValueError('站点保护目录异常')
+    paths=([latest] if latest.exists() else [])+sorted(directory.glob('*.json'))
+    for path in paths:
+        if path.is_symlink(): raise ValueError('操作记录路径异常')
+        record=json.loads(path.read_text())
+        if path!=latest and (record.get('id')!=path.stem or not record.get('site')):
+            raise ValueError('站点保护记录异常')
+        if recovery_required(record): pending[record['id']]=record
+    return list(pending.values())
 
 
 def guard_mutation(root,args):
-    path=root/'operation.json'
-    if not path.exists(): return
-    record=json.loads(path.read_text())
-    if not recovery_required(record): return
-    if args.cmd in ('recover','stop') or (args.cmd in ('core','app') and args.action=='rollback'): return
+    pending=unresolved(root)
+    if not pending or args.cmd in ('recover','stop'): return
     if args.cmd=='backup' and args.task in (None,'run','copy','unschedule') and not getattr(args,'keep',None): return
-    raise ValueError('上次维护操作待核查，已阻止变更。请执行 fdm history --show '+record['id']+' 和 fdm recover --dry-run')
+    action=getattr(args,'action',None)
+    for record in pending:
+        kind=record.get('action','')
+        if action=='rollback' and (args.cmd,kind) in (('core','core_upgrade'),('app','update')):
+            continue
+        if is_site_operation(record):
+            # Only operations known to stay within another site may proceed.
+            if args.cmd=='site' and action=='use': continue
+            target=None
+            if args.cmd=='site' and action in ('activate','delete'):
+                target=args.target
+            if args.cmd in ('restore','migrate') or getattr(args,'site_app',False):
+                target=getattr(args,'site',None)
+            if target and target.lower()!=record['site'].lower(): continue
+        raise ValueError('存在未解决操作 '+record['id']+'，请执行 fdm history --show '+record['id']+' 或 fdm recover --dry-run')
 
 
 def history(root, limit):
