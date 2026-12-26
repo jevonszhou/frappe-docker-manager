@@ -29,3 +29,18 @@ jobs:
       - name: Compose service lifecycle
         if: matrix.python == '3.12'
         run: python -m unittest discover -s tests -p compose_smoke.py -v
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [restore, upgrade]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -u tests/live.py ${{ matrix.scenario }}

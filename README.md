@@ -1,6 +1,10 @@
-# Frappe Docker Manager v0.3.1-alpha
+# Frappe Docker Manager v0.4.0-beta
 
-中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点和多站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+中文 Frappe Docker 管理 CLI，MIT 许可证。Beta 测试版，不建议直接用于生产。支持单站点和多站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+
+## v0.4.0-beta 发布验证
+
+在独立 Linux Docker 主机分别执行 `python3 -u tests/live.py restore` 和 `python3 -u tests/live.py upgrade`。需要 Git、Compose v2、空闲端口 18081 和足够的 Docker 空间。测试会拉取镜像，创建随机项目、测试数据库和卷，结束时清理测试项目。禁止使用生产 Docker 主机。测试覆盖数据库标记、公私文件、损坏拒绝、异地副本、迁移包及重复核心升级和回退。实测结果以对应提交的 CI 为准。
 
 ## v0.3.1-alpha 多站点测试指南
 

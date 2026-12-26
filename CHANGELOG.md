@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.0-beta（2026-12-26）
+
+- 增加真实 Docker 环境恢复、迁移和重复升级回退演练，覆盖附件内容、站点隔离、故障注入及前端请求。
+- 版本比较支持 alpha、beta、rc 和正式版本。
+
 ## v0.3.1-alpha（2026-12-26）
 
 - 新增 site list/create/use/delete/activate 和全局 --site，区分部署主站、CLI 默认站点和临时目标。

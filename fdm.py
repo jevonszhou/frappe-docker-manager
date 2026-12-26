@@ -97,7 +97,7 @@ from fdm_lib.deployment import (
 
 from fdm_lib.sites import site_parser, site_name
 
-VERSION="0.3.1-alpha"
+VERSION="0.4.0-beta"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -106,12 +106,12 @@ def tool_version(source):
     for node in tree.body:
         if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='VERSION' for t in node.targets):
             value=ast.literal_eval(node.value)
-            if isinstance(value,str) and re.fullmatch(r'\d+\.\d+\.\d+(?:-alpha)?',value): return value
+            if isinstance(value,str) and re.fullmatch(r'\d+\.\d+\.\d+(?:-(?:alpha|beta|rc))?',value): return value
     raise ValueError('远程源码缺少有效版本号')
 
 def tool_version_key(value):
     base,_,suffix=value.partition('-')
-    return (*map(int,base.split('.')),not suffix)
+    return (*map(int,base.split('.')),{'alpha':0,'beta':1,'rc':2,'':3}[suffix])
 
 def tool_git(*args, capture=False):
     return subprocess.run(['git',*map(str,args)],check=True,text=True,stdout=subprocess.PIPE if capture else None,timeout=180,env={**os.environ,'GIT_TERMINAL_PROMPT':'0'}).stdout
