@@ -1,0 +1,116 @@
+name: Publish FDM v1.0.0
+on:
+  push:
+    branches: ['publish/v1.0.0-2ade0a2']
+permissions:
+  contents: write
+concurrency: publish-fdm-v1.0.0
+jobs:
+  publish:
+    if: github.repository == 'jevonszhou/frappe-docker-manager'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TARGET: 2ade0a2961868bc0d4cb617236a1e8ebc5faeb8f
+      ZIP: frappe-docker-manager-v1.0.0.zip
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 2ade0a2961868bc0d4cb617236a1e8ebc5faeb8f
+          persist-credentials: false
+      - name: Build exact tested tree and verify local fingerprint
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib,subprocess,zipfile,tempfile,sys
+          files=sorted(set(subprocess.check_output(['git','ls-files'],text=True).splitlines()+'.gitattributes tests/compose_smoke.py'.split()+[p.as_posix() for pattern in ('tests/*.py','fdm_lib/*.py','docs/*.md','.github/workflows/*.yml') for p in Path('.').glob(pattern)]))
+          content={f:Path(f).read_bytes().replace(b'\r\n',b'\n') for f in files}
+          def gitid(kind,data):
+              return hashlib.sha1(kind+b' '+str(len(data)).encode()+b'\0'+data).digest()
+          def tree(base):
+              names={}
+              for f,data in content.items():
+                  if not f.startswith(base): continue
+                  name,slash,_=f[len(base):].partition('/')
+                  if slash: names[name+'/']=b'40000 '+name.encode()+b'\0'+tree(base+name+'/')
+                  else: names[name]=b'100644 '+name.encode()+b'\0'+gitid(b'blob',data)
+              return gitid(b'tree',b''.join(names[key] for key in sorted(names)))
+          digest=tree('').hex()
+          print(digest)
+
+          assert digest=='cb07776ca11e786b66336d59ad29454b582d9278'
+          name='frappe-docker-manager-v1.0.0'
+          dest=Path('.')/(name+'.zip')
+          with zipfile.ZipFile(dest,'x') as z:
+              for f,data in content.items():
+                  item=zipfile.ZipInfo(name+'/'+f,(2026,12,26,12,0,0))
+                  item.create_system=3
+                  item.external_attr=(0o100755 if f.endswith('.sh') or f=='fdm.py' else 0o100644)<<16
+                  z.writestr(item,data,compress_type=zipfile.ZIP_STORED)
+          with zipfile.ZipFile(dest) as z,tempfile.TemporaryDirectory() as td:
+              assert z.testzip() is None and len(z.namelist())==len(files)
+              z.extractall(td)
+              base=Path(td)/name
+              assert all((base/f).read_bytes()==data for f,data in content.items())
+              print('files',len(files),flush=True)
+          print(dest,dest.stat().st_size,hashlib.sha256(dest.read_bytes()).hexdigest())
+
+          checksum=dest.with_suffix('.zip.sha256')
+          with checksum.open('x',encoding='ascii',newline='\n') as stream:
+              stream.write(hashlib.sha256(dest.read_bytes()).hexdigest()+'  '+dest.name+'\n')
+          PY
+          echo '70785d1707303a82f10c5e79118e23cef3efd72a3f489cee6b95423a7ab8fc30  frappe-docker-manager-v1.0.0.zip' | sha256sum -c -
+          sha256sum -c "$ZIP.sha256"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/check"
+          cd "$RUNNER_TEMP/check/frappe-docker-manager-v1.0.0"
+          export HOME="$RUNNER_TEMP/isolated-home"
+          sh install.sh
+          "$HOME/.local/bin/fdm" --version | grep -Fx 'Frappe Docker Manager 1.0.0'
+      - name: Publish release and verify both downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$TARGET"
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ## Frappe Docker Manager v1.0.0 正式版
+
+          支持持久化 Bench、APP 依赖检查、核心升级与回退、独立站点备份和恢复、站点克隆与迁移。新增 `fdm readiness` 全站上线检查。
+
+          [安装与升级](https://github.com/jevonszhou/frappe-docker-manager/blob/v1.0.0/README.md) · [更新记录](https://github.com/jevonszhou/frappe-docker-manager/blob/v1.0.0/CHANGELOG.md) · [运维与验收手册](https://github.com/jevonszhou/frappe-docker-manager/blob/v1.0.0/docs/OPERATIONS.md)
+
+          ### 校验并安装
+
+          下载下方 **frappe-docker-manager-v1.0.0.zip** 和同名 **.zip.sha256** 文件到同一目录，在 Linux 上执行以下命令。
+
+          ```sh
+          sha256sum -c frappe-docker-manager-v1.0.0.zip.sha256 &&
+          unzip frappe-docker-manager-v1.0.0.zip &&
+          cd frappe-docker-manager-v1.0.0 &&
+          sh install.sh &&
+          "$HOME/.local/bin/fdm" --version
+          ```
+
+          已有部署只更新工具，不要重新执行 `fdm install`。生产变更前请独立备份并演练恢复。校验文件仅适用于上述安装包，GitHub 自动生成的 Source code 压缩包使用不同的目录结构。
+
+          ### 已验证范围
+
+          [自动化验证](https://github.com/jevonszhou/frappe-docker-manager/actions/runs/51920434385) 覆盖 Python 3.11–3.13、Docker Compose、真实多站点安装卸载、数据库及公私附件恢复、迁移包隔离和两轮 ERPNext 16.64.0 到 16.64.1 的升级回退。Frappe 为 16.68.0。跨物理服务器、第三方 APP 组合和长期负载需在目标环境另行验证。
+
+          提交 `2ade0a2961868bc0d4cb617236a1e8ebc5faeb8f`
+
+          SHA256 `70785d1707303a82f10c5e79118e23cef3efd72a3f489cee6b95423a7ab8fc30`
+          NOTES
+          if gh api "repos/$GH_REPO/git/ref/tags/v1.0.0" > "$RUNNER_TEMP/tag.json" 2>/dev/null; then
+            test "$(jq -r .object.sha "$RUNNER_TEMP/tag.json")" = "$TARGET"
+          fi
+          gh release create v1.0.0 "$ZIP" "$ZIP.sha256" --target "$TARGET" --title "Frappe Docker Manager v1.0.0" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          test "$(gh api "repos/$GH_REPO/commits/v1.0.0" --jq .sha)" = "$TARGET"
+          gh release view v1.0.0 --json tagName,url,isDraft,isPrerelease,assets
+          gh release download v1.0.0 -D "$RUNNER_TEMP/download" -p "$ZIP" -p "$ZIP.sha256"
+          cmp "$ZIP.sha256" "$RUNNER_TEMP/download/$ZIP.sha256"
+          cd "$RUNNER_TEMP/download"
+          sha256sum -c "$ZIP.sha256"
