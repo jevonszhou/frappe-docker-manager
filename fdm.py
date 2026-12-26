@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-import gzip, tarfile, ast, tempfile, tomllib, argparse, contextlib, getpass, json, os, re, subprocess, sys, time, pathlib, hashlib, fcntl
+import gzip, tarfile, ast, tempfile, tomllib, argparse, contextlib, getpass, json, os, re, subprocess, sys, time, pathlib, hashlib
+if os.name == "posix":
+    import fcntl
 P=pathlib.Path
-VERSION="0.2.13-alpha"
+VERSION="0.2.15-alpha"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -48,7 +50,7 @@ def self_update(check=False, yes=False):
         if tool_git('-C',repo,'rev-parse','HEAD',capture=True).strip()!=commit: raise ValueError('源码 Commit 不一致')
         if (repo/'fdm.py').read_text()!=source: raise ValueError('源码内容不一致')
         compile(source,str(repo/'fdm.py'),'exec')
-        subprocess.run(['sh',str(repo/'install.sh')],check=True,cwd=repo)
+        subprocess.run(['sh',str(repo/'install.sh')],check=True,cwd=repo,timeout=180)
         print('工具升级完成；请执行 fdm --version')
 
 class LockTimeout(RuntimeError):
@@ -69,6 +71,8 @@ def lock_holders(path):
 
 @contextlib.contextmanager
 def operation_lock(root, timeout=30, shared=False):
+    if os.name != 'posix':
+        raise RuntimeError('部署操作需要 Linux 文件锁，请在 Linux 主机运行')
     path=root/'.lock'
     with path.open('a') as lock:
         deadline=time.monotonic()+timeout
@@ -95,15 +99,155 @@ def lock_timeout(value):
     if not math.isfinite(seconds) or not 0<=seconds<=3600: raise argparse.ArgumentTypeError('等待时间须在 0 至 3600 秒之间')
     return seconds
 
-def doctor(root):
+COMMAND_TIMEOUT = 3600
+SERVICES = ('backend','frontend','scheduler','queue-short','queue-long','websocket','db','redis-cache','redis-queue')
+
+
+def command_timeout(value):
+    try:
+        seconds=int(value)
+    except ValueError:
+        seconds=0
+    if not 1 <= seconds <= 86400:
+        raise argparse.ArgumentTypeError('命令超时须为 1 至 86400 秒的整数')
+    return seconds
+
+
+def event_limit(value):
+    limit=int(value)
+    if not 1 <= limit <= 10000:
+        raise argparse.ArgumentTypeError('日志条数须在 1 至 10000 之间')
+    return limit
+
+
+def service_issues(output, required):
+    # Compose v2 emits either a JSON array or one object per line.
+    rows=json.loads(output) if output.lstrip().startswith('[') else [
+        json.loads(line) for line in output.splitlines() if line.strip()]
+    missing=set(required)
+    issues=[]
+    for row in rows:
+        if not isinstance(row,dict):
+            raise ValueError('Compose 状态格式错误')
+        name=row.get('Service')
+        if name not in required:
+            continue
+        missing.discard(name)
+        state=row.get('State')
+        health=row.get('Health')
+        if state!='running' or health not in ('healthy','',None):
+            issues.append(f'{name}={state}/{health or "-"}')
+    return issues+[name+'=missing' for name in sorted(missing)]
+
+
+def audit(root, event):
+    # Only callers' fixed command names and status fields. Never store argv or output.
+    path=root/'events.jsonl'
+    with path.open('a',encoding='utf-8') as log:
+        log.write(json.dumps(dict(event,time=time.time(),pid=os.getpid()))+'\n')
+
+
+def interrupted(exc):
+    # A failed cleanup or record write may mask the original timeout.
+    seen=set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc,(subprocess.TimeoutExpired,KeyboardInterrupt,SystemExit)):
+            return True
+        seen.add(id(exc))
+        exc=exc.__context__
+    return False
+
+
+@contextlib.contextmanager
+def tracked(root, command, readonly):
+    marker=root/'pending.json'
+    if not readonly and marker.exists():
+        raise RuntimeError('上次操作未确认结束。先运行 fdm doctor，核实容器任务和站点状态后再使用 acknowledge')
+    event=dict(command=command,id=str(time.time_ns()))
+    audit(root,dict(event,status='started'))
+    if not readonly:
+        write(marker,json.dumps(event))
+    start=time.monotonic()
+    status='completed'
+    try:
+        yield
+    except BaseException as exc:
+        status='failed'
+        event['error']=type(exc).__name__
+        if interrupted(exc):
+            status='interrupted'
+        raise
+    finally:
+        audit(root,dict(event,status=status,seconds=round(time.monotonic()-start,3)))
+        if not readonly and status!='interrupted':
+            marker.unlink()
+
+
+def history(root, limit):
+    from collections import deque
+    path=root/'events.jsonl'
+    if not path.exists():
+        print('暂无命令记录')
+        return
+    with path.open(encoding='utf-8') as log:
+        for line in deque(log,maxlen=limit):
+            print(line.rstrip())
+
+
+def acknowledge(root, expected):
+    path=root/'pending.json'
+    if not path.exists() or json.loads(path.read_text())['id']!=expected:
+        raise ValueError('未找到匹配的待确认操作')
+    audit(root,dict(id=expected,status='acknowledged'))
+    path.unlink()
+    print('已解除操作限制。站点及服务未变更。')
+
+
+def doctor(root, lock_only=False):
     path=root/'.lock'
     print('部署目录：',root)
-    print('锁文件：',path)
     print('持锁 PID：',lock_holders(path) if path.exists() else '无锁文件')
+    pending=root/'pending.json'
     try:
-        with operation_lock(root,0): print('独占锁检查：可获取')
-    except LockTimeout: print('独占锁检查：占用中'); return 1
-    return 0
+        with operation_lock(root,0):
+            print('独占锁检查：可获取')
+            if lock_only:
+                return 0
+            failed=False
+            if pending.exists():
+                item=json.loads(pending.read_text())
+                print('待确认操作：',item['command'],item['id'])
+                failed=True
+            last=root/'operation.json'
+            if last.exists():
+                record=json.loads(last.read_text())
+                print('最近维护操作：',record.get('status'),record.get('phase'))
+                failed |= record.get('status') in ('in_progress','recovering') or bool(record.get('manual_check'))
+            m=Manager(root)
+            if not m.c:
+                print('尚未初始化')
+                return 1
+            issues=m.health(SERVICES)
+            print('Compose：',', '.join(issues) or '运行正常')
+            failed |= bool(issues)
+            if not issues:
+                config=json.loads(m.exec('cat','sites/'+m.c['site']+'/site_config.json',capture=True))
+                if config.get('maintenance_mode',0) not in (0,'0'):
+                    print('站点处于维护模式或状态未知')
+                    failed=True
+                else:
+                    m.ping()
+                    print('站点 HTTP ping 正常')
+            return int(failed)
+    except LockTimeout:
+        print('独占锁检查：占用中')
+        try:
+            item=json.loads(pending.read_text())
+            print('写操作记录：',item['command'],item['id'])
+        except FileNotFoundError:
+            pass
+        return 1
+
 
 def requirements_args(helptext, app):
     if re.search(r"\[APPS?\]\s*\.\.\.", helptext, re.I):
@@ -203,7 +347,7 @@ def normalize_install_sources(root,names):
     return result
 
 def run(*args, capture=False, cwd=None):
-    return subprocess.run(list(map(str,args)),check=True,cwd=cwd,text=True,stdout=subprocess.PIPE if capture else None).stdout
+    return subprocess.run(list(map(str,args)),check=True,cwd=cwd,timeout=COMMAND_TIMEOUT,text=True,stdout=subprocess.PIPE if capture else None).stdout
 
 def resolve_ref(url, ref):
     valid(ref,r'[A-Za-z0-9][A-Za-z0-9._/-]*')
@@ -375,72 +519,180 @@ class Manager:
     def installed_apps(self):
         return sorted({line.split()[0] for line in self.site('list-apps',capture=True).splitlines() if line.strip()})
     def operation_record(self, record, **changes):
-        record.update(changes, time=time.time())
-        write(self.root/'operation.json',json.dumps(record,indent=2))
+        now=time.time()
+        record.setdefault('id',str(time.time_ns()))
+        record.setdefault('started',now)
+        record.update(changes,time=now)
+        event={k:record[k] for k in ('time','phase','status','current_app') if k in record}
+        record.setdefault('events',[]).append(event)
+        history=self.root/'operations'
+        history.mkdir(mode=0o700,exist_ok=True)
+        key=str(record['id'])
+        if not re.fullmatch('[0-9]+',key): raise ValueError('操作编号无效')
+        data=json.dumps(record,indent=2)
+        write(history/(key+'.json'),data)
+        write(self.root/'operation.json',data)
+
+    def health(self, required):
+        return service_issues(self.dc('ps','--all','--format','json',capture=True),required)
+
+    def wait_services(self, services, seconds=60):
+        deadline=time.monotonic()+seconds
+        while True:
+            issues=self.health({'backend',*services})
+            if not issues:
+                return
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise RuntimeError('服务未就绪：'+', '.join(issues))
+            time.sleep(min(2,remaining))
+
+    def ping(self):
+        import http.client
+        conn=http.client.HTTPConnection('127.0.0.1',int(self.c['port']),timeout=5)
+        try:
+            conn.request('GET','/api/method/ping',headers={'Host':self.c['site']})
+            response=conn.getresponse()
+            payload=json.loads(response.read(4096)) if response.status==200 else None
+            if not isinstance(payload,dict) or payload.get('message')!='pong':
+                raise RuntimeError('站点 ping 响应异常')
+        except http.client.HTTPException as exc:
+            raise RuntimeError('站点 HTTP 协议错误') from exc
+        finally:
+            conn.close()
+
+    def resume_services(self,record,restart=True):
+        if restart: self.dc('restart','backend')
+        services=record['running_before']
+        if services:
+            if record.get('action')=='image_update':
+                self.dc('up','-d','--no-deps',*services)
+            else:
+                self.dc('start',*services)
+        if record.get('verify_services'):
+            self.wait_services(services)
+        self.site('set-maintenance-mode','on' if record['maintenance_before'] else 'off')
+
+    def rollback_checkouts(self,record):
+        for name,item in reversed(list(record.get('git_changes',{}).items())):
+            def git(*args):
+                return (self.exec('git','-C','apps/'+name,*args,capture=True) or '').strip()
+            if item.get('stash_pending'): raise ValueError('暂存操作未确认，请检查 Git stash')
+            if git('status','--porcelain') or git('rev-parse','HEAD') not in (item['old'],item['new']):
+                raise ValueError('工作区发生变化，需人工检查 '+name)
+            branch=item['branch']
+            if branch and git('rev-parse','refs/heads/'+branch)!=item['old']:
+                raise ValueError('原分支已变化 '+name)
+            if branch: git('checkout',branch,'--')
+            else: git('checkout','--detach',item['old'])
+            if item.get('stash'): git('stash','apply','--index',item['stash'])
+            item['restored']=True
+            self.operation_record(record,phase='rollback_git')
+
     def recover_pre_site(self, record):
-        if record.get('site')!=self.c['site'] or record.get('action')!='install' or record.get('site_changed') is not False:
-            raise ValueError('无法确认未变更站点数据库，禁止自动恢复')
+        if record.get('error') in ('TimeoutExpired','KeyboardInterrupt') or record.get('recovery_error') in ('TimeoutExpired','KeyboardInterrupt'):
+            raise ValueError('上次维护被中断，请人工检查后恢复')
+        if record.get('site')!=self.c['site'] or record.get('site_changed') is not False:
+            raise ValueError('无法确认站点状态，禁止自动恢复')
+        if record.get('action')=='update':
+            if record.get('environment_changed') is not False or not record.get('rollback_verified'):
+                raise ValueError('尚未确认源码及依赖安全，禁止自动恢复')
+        elif record.get('action')!='install':
+            raise ValueError('该操作不支持自动恢复')
         if record.get('status') not in ('in_progress','failed','recovering'):
-            raise ValueError('没有可恢复的安装操作')
+            raise ValueError('没有可恢复的操作')
         if self.installed_apps()!=record['installed_before']:
             raise ValueError('站点 APP 清单发生变化，禁止自动恢复')
         current=self.revisions()
+        if record['action']=='update' and current!=record['revisions_before']:
+            raise ValueError('更新前后源码清单不同，禁止自动恢复')
         if any(current.get(n)!=rev for n,rev in record['revisions_before'].items()):
             raise ValueError('原有 APP 版本发生变化，禁止自动恢复')
         self.exec('uv','pip','check','--python','/home/frappe/frappe-bench/env/bin/python')
         self.site('clear-cache'); self.site('clear-website-cache')
         self.operation_record(record,status='recovering')
         try:
-            self.dc('restart','backend')
-            services=record['running_before']
-            if services: self.dc('start',*services)
-            if not record['maintenance_before']: self.site('set-maintenance-mode','off')
-            self.operation_record(record,status='recovered',phase='service_recovery')
-        except Exception:
-            self.site('set-maintenance-mode','on')
+            self.resume_services(record)
+            self.operation_record(record,status='recovered',phase='service_recovery',manual_check=False)
+        except (Exception,KeyboardInterrupt) as exc:
+            self.operation_record(record,status='failed',recovery_error=type(exc).__name__,manual_check=True)
+            if interrupted(exc):
+                raise
+            try:
+                self.site('set-maintenance-mode','on')
+            finally:
+                if record['running_before']: self.dc('stop',*record['running_before'])
             raise
-        print('原有服务已尝试恢复；请验证网页和静态资源。失败 APP 源码保留。',flush=True)
+        print('已尝试恢复原有服务，请验证网页和静态资源。',flush=True)
     def recover(self):
         path=self.root/'operation.json'
         if not path.exists(): raise ValueError('无操作记录')
         record=json.loads(path.read_text())
         if not all(k in record for k in ('installed_before','revisions_before','running_before','maintenance_before')):
             raise ValueError('旧版记录缺少恢复基线，请按 README 手动检查恢复')
+        self.app_site()
         self.recover_pre_site(record)
     @contextlib.contextmanager
     def maintenance(self, record=None):
+        if record is None:
+            record=dict(action='migrate',site=self.c['site'],site_changed=False)
         services=('frontend','scheduler','queue-short','queue-long','websocket')
-        running=[n for n in self.dc('ps','--services','--status','running',capture=True).split() if n in services]
-        config=json.loads(self.exec('cat','sites/'+self.c['site']+'/site_config.json',capture=True))
-        prior=bool(config.get('maintenance_mode',0))
-        if record is not None:
-            self.operation_record(record,running_before=running,maintenance_before=prior,phase='backup')
-        self.site('set-maintenance-mode','on')
+        self.operation_record(record,status='in_progress',phase='snapshot')
+        touched=False
         try:
+            running=[n for n in self.dc('ps','--services','--status','running',capture=True).split() if n in services]
+            config=json.loads(self.exec('cat','sites/'+self.c['site']+'/site_config.json',capture=True))
+            prior=config.get('maintenance_mode',0)
+            if prior not in (0,1,'0','1'): raise ValueError('无法确定维护状态')
+            self.operation_record(record,running_before=running,verify_services=True,maintenance_before=bool(int(prior)),phase='maintenance')
+            touched=True
+            self.site('set-maintenance-mode','on')
+            self.operation_record(record,phase='stop')
             if running: self.dc('stop',*running)
+            self.operation_record(record,phase='backup')
             backup=self.backup()
-            if record is not None: self.operation_record(record,backup=str(backup),phase='prepared')
-        except Exception:
-            if running: self.dc('start',*running)
-            if not prior: self.site('set-maintenance-mode','off')
-            raise
-        try:
+            self.operation_record(record,backup=str(backup),phase='prepared')
+            if record['action']=='migrate': self.operation_record(record,phase='migrate',site_changed=True)
             yield
-            self.dc('restart','backend')
-            # Successful operations also recover services stopped by an earlier failed install.
-            self.dc('up','-d')
-            self.site('set-maintenance-mode','off')
-        except Exception:
-            if record is not None:
-                self.operation_record(record,status='failed')
-                if record.get('action')=='install' and record.get('site_changed') is False:
-                    try: self.recover_pre_site(record)
-                    except Exception as err:
-                        self.operation_record(record,status='failed',recovery_error=type(err).__name__)
-                        print('自动恢复检查未通过，保留维护模式；请人工检查。',file=sys.stderr)
+            self.operation_record(record,phase='resume')
+            self.resume_services(record)
+            self.operation_record(record,status='completed',phase='completed')
+        except (Exception,KeyboardInterrupt) as error:
+            failed=record['phase']
+            record.update(failed_phase=failed,error=type(error).__name__,status='failed')
+            try:
+                if touched and interrupted(error):
+                    record['manual_check']=True
+                elif touched and failed in ('maintenance','stop','backup','prepared','copy'):
+                    self.resume_services(record,restart=False)
+                    record['services_restored']=True
+                elif touched and not record['site_changed'] and record['action']=='update' and not record['environment_changed']:
+                    self.rollback_checkouts(record)
+                    record['rollback_verified']=True
+                    self.recover_pre_site(record)
+                elif touched and not record['site_changed'] and record['action']=='install':
+                    self.recover_pre_site(record)
+                elif touched:
+                    record['manual_check']=True
+            except (Exception,KeyboardInterrupt) as recovery:
+                record.update(status='failed',manual_check=True,recovery_error=type(recovery).__name__)
+                if interrupted(recovery):
+                    self.operation_record(record)
                     raise
-            print('变更阶段失败：保持维护模式，请检查 APP 状态后手动恢复。',file=sys.stderr)
+            if record.get('manual_check') and not interrupted(error):
+                for label,fn,args in [('maintenance',self.site,('set-maintenance-mode','on')),('stop',self.dc,('stop',*running))]:
+                    if label=='stop' and not running: continue
+                    try: fn(*args)
+                    except subprocess.TimeoutExpired:
+                        record.setdefault('isolation_errors',{})[label]='TimeoutExpired'
+                        self.operation_record(record)
+                        raise
+                    except Exception as exc: record.setdefault('isolation_errors',{})[label]=type(exc).__name__
+                print('请检查维护模式、服务及备份，勿直接启动或重复迁移。',file=sys.stderr)
+            self.operation_record(record)
+            print('失败阶段:',failed,'记录:',self.root/'operation.json',file=sys.stderr)
             raise
+
     def local_metadata(self,n):
         def read(path):
             return self.exec('sh','-c','if test -f "$1"; then cat "$1"; fi','sh','apps/'+n+'/'+path,capture=True)
@@ -529,10 +781,12 @@ class Manager:
             if 'frappe' in names: raise ValueError('不可卸载 Framework')
             self.confirm_app_removal(names)
         else: raise ValueError('此操作需要持久化模式')
-        self.backup()
-        for n in names:
-            if action=='install': self.site('install-app',n)
-            else: self.site('uninstall-app',n,'--yes')
+        record=dict(action='image_'+action,site=self.c['site'],site_changed=False)
+        with self.maintenance(record):
+            for n in names:
+                self.operation_record(record,phase=action,current_app=n,site_changed=True)
+                if action=='install': self.site('install-app',n)
+                else: self.site('uninstall-app',n,'--yes')
     def dynamic(self,action,names,ref=None,dirty="ask"):
         explicit={}
         for item in names:
@@ -543,7 +797,7 @@ class Manager:
         names=list(dict.fromkeys(item.partition("@")[0] for item in names))
         dirty_apps=set()
         if self.c['mode']!='persistent': raise ValueError('此操作需要持久化模式')
-        if action in ('install','uninstall','remove'): self.app_site()
+        self.app_site()
         available=self.exec('ls','apps',capture=True).split()
         installed={line.split()[0] for line in self.site('list-apps',capture=True).splitlines() if line.strip()}
         plans={}
@@ -593,13 +847,14 @@ class Manager:
         if action in ('install','update') and any(n not in available for n in names):
             if '--skip-assets' not in self.bench('get-app','--help',capture=True):
                 raise ValueError('当前 Bench 不支持分阶段 get-app --skip-assets')
-        record=dict(action=action,apps=names,status='in_progress',site=self.c['site'],site_changed=False,installed_before=sorted(installed),revisions_before=self.revisions())
+        record=dict(action=action,environment_changed=False,git_changes={},apps=names,status='in_progress',site=self.c['site'],site_changed=False,installed_before=sorted(installed),revisions_before=self.revisions())
         self.operation_record(record,phase='preflight')
         with self.maintenance(record):
             for n in names:
                 self.operation_record(record,phase='app_prepare',current_app=n)
                 print('执行 '+action+': '+n,flush=True)
                 if action=='install' or (action=='update' and n not in plans):
+                    self.operation_record(record,environment_changed=True,phase='dependencies')
                     if n not in available:
                         url,branch=CAT[n]; self.bench('get-app','--skip-assets','--branch',selected[n],url); available.append(n)
                         if self.exec('git','-C','apps/'+n,'rev-parse','HEAD',capture=True).strip()!=pins[n]: raise ValueError('远程版本已变化，请重新预检: '+n)
@@ -614,30 +869,51 @@ class Manager:
                         self.site('install-app',n); installed.add(n)
                 elif action=='update':
                     remote,target=plans[n]
+                    before=self.exec('git','-C','apps/'+n,'rev-parse','HEAD',capture=True).strip()
+                    if before!=record['revisions_before'][n]: raise ValueError('更新前版本已变化')
+                    self.operation_record(record,phase='fetch')
+                    self.exec('git','-C','apps/'+n,'fetch',remote,target)
+                    if self.exec('git','-C','apps/'+n,'rev-parse','FETCH_HEAD^{commit}',capture=True).strip()!=pins[n]: raise ValueError('远程版本已变化: '+n)
+                    item=dict(old=before,new=pins[n],branch=self.exec('git','-C','apps/'+n,'branch','--show-current',capture=True).strip())
+                    record['git_changes'][n]=item
                     if n in dirty_apps:
-                        before=self.exec('git','-C','apps/'+n,'rev-parse','HEAD',capture=True).strip()
-                        self.exec('git','-C','apps/'+n,'stash','push','--include-untracked','-m','fdm-before-update-'+str(time.time_ns()))
+                        if not self.exec('git','-C','apps/'+n,'status','--porcelain',capture=True).strip(): raise ValueError('工作区已变化')
+                        item['stash_pending']=True
+                        self.operation_record(record,phase='stash')
+                        marker='fdm-before-update-'+str(time.time_ns())
+                        self.exec('git','-C','apps/'+n,'stash','push','--include-untracked','-m',marker)
                         stash=self.exec('git','-C','apps/'+n,'rev-parse','refs/stash',capture=True).strip()
+                        if not self.exec('git','-C','apps/'+n,'log','-1','--format=%s',stash,capture=True).strip().endswith(': '+marker):
+                            raise ValueError('无法确认本次 Git stash')
+                        item.update(stash=stash,stash_pending=False)
+                        self.operation_record(record,phase='stash_saved')
                         dest=self.root/'code-backups'; dest.mkdir(mode=0o700,exist_ok=True)
                         stash_record=dest/(n+'-'+str(time.time_ns())+'.json')
                         write(stash_record,json.dumps(dict(app=n,head=before,stash=stash,target=target)))
-                        print('本地修改保存在 Git stash（不自动恢复）: '+stash+'; '+str(stash_record),flush=True)
+                        print('本地修改保存在 Git stash（更新成功后不自动应用）: '+stash+'; '+str(stash_record),flush=True)
                     if self.exec('git','-C','apps/'+n,'status','--porcelain',capture=True).strip(): raise ValueError('工作区仍有修改: '+n)
-                    self.exec('git','-C','apps/'+n,'fetch',remote,target)
-                    if self.exec('git','-C','apps/'+n,'rev-parse','FETCH_HEAD^{commit}',capture=True).strip()!=pins[n]: raise ValueError('远程版本已变化: '+n)
-                    self.exec('git','-C','apps/'+n,'checkout','--detach','FETCH_HEAD')
-                    print(n+' 更新后 Commit: '+self.exec('git','-C','apps/'+n,'rev-parse','HEAD',capture=True).strip(),flush=True)
+                    self.operation_record(record,phase='checkout')
+                    self.exec('git','-C','apps/'+n,'checkout','--detach',pins[n])
+                    self.operation_record(record,phase='dependencies',environment_changed=True)
                     self.bench(*requirements_args(helptext,n))
+                    self.operation_record(record,phase='assets')
                     self.bench('build','--app',n)
-                elif action=='uninstall': self.site('uninstall-app',n,'--yes')
-                elif action=='remove': self.bench('remove-app',n)
+                elif action=='uninstall':
+                    self.operation_record(record,phase='uninstall',site_changed=True)
+                    self.site('uninstall-app',n,'--yes')
+                elif action=='remove':
+                    self.operation_record(record,phase='remove',environment_changed=True)
+                    self.bench('remove-app',n)
+            self.operation_record(record,phase='dependency_check')
             self.exec('uv','pip','check','--python','/home/frappe/frappe-bench/env/bin/python')
             self.operation_record(record,phase='migrate',site_changed=True)
             self.site('migrate')
+            self.operation_record(record,phase='cache')
             self.site('clear-cache')
             self.site('clear-website-cache')
-        self.c['apps']=self.exec('ls','apps',capture=True).split(); self.save()
-        self.operation_record(record,status='completed',phase='completed')
+            self.operation_record(record,phase='save')
+            self.c['apps']=self.exec('ls','apps',capture=True).split()
+            self.save()
     def site(self,*args,capture=False): return self.bench('--site',self.c['site'],*args,capture=capture)
     def build(self,apps):
         refs={}
@@ -698,23 +974,58 @@ class Manager:
         if self.c['mode']=='persistent' and ('apps-lock.json' not in m['files'] or json.loads((folder/'apps-lock.json').read_text())!=self.revisions()): raise ValueError('APP 版本不匹配')
         db,pub,priv=(folder/roles[role] for role in ('database','public_files','private_files'))
         print('恢复批次: '+batch); print(json.dumps(roles,ensure_ascii=False,indent=2))
-        if dry_run: return
+        self.app_site()
+        def check_keys():
+            current=json.loads(self.exec('cat','sites/'+self.c['site']+'/site_config.json',capture=True))
+            for name in (roles['site_config'],'site_config.json'):
+                saved=json.loads((folder/name).read_text())
+                if not isinstance(saved,dict) or not isinstance(current,dict): raise ValueError('站点配置无效')
+                if current.get('encryption_key')!=saved.get('encryption_key'): raise ValueError('加密密钥不匹配，禁止自动恢复')
+        check_keys()
+        if dry_run:
+            print('恢复预检通过，未执行写入。')
+            return
         if input('输入站点名确认覆盖: ')!=self.c['site']: raise ValueError('取消')
-        current=json.loads(self.dc('exec','-T','backend','cat','sites/'+self.c['site']+'/site_config.json',capture=True)); saved=json.loads((folder/roles['site_config']).read_text())
-        if current.get('encryption_key')!=saved.get('encryption_key'): raise ValueError('加密密钥不匹配，禁止自动恢复')
-        self.backup(); self.site('set-maintenance-mode','on'); self.dc('stop','frontend','scheduler','queue-short','queue-long','websocket')
-        base='/home/frappe/frappe-bench/sites/'+self.c['site']; target=base+'/private/backups/'
-        for p in (db,pub,priv): self.dc('cp',p,'backend:'+target+p.name)
-        self.site('restore',target+db.name,'--with-public-files',target+pub.name,'--with-private-files',target+priv.name,'--db-root-password',self.c['db_password'])
-        self.site('migrate'); self.site('set-maintenance-mode','off'); self.dc('up','-d')
+        check_keys()
+        record=dict(action='restore',site=self.c['site'],site_changed=False,source=str(folder),batch=batch)
+        with self.maintenance(record):
+            self.operation_record(record,phase='copy')
+            check_keys()
+            target='/home/frappe/frappe-bench/sites/'+self.c['site']+'/private/backups/'
+            for p in (db,pub,priv):
+                if digest(p)!=m['files'][p.name]: raise ValueError('预检后备份发生变化')
+                self.dc('cp',p,'backend:'+target+p.name)
+            self.operation_record(record,phase='restore',site_changed=True)
+            self.site('restore',target+db.name,'--with-public-files',target+pub.name,'--with-private-files',target+priv.name,'--db-root-password',self.c['db_password'])
+            self.operation_record(record,phase='migrate')
+            self.site('migrate')
     def update(self,tag):
+        self.app_site()
         if self.c['mode']=='custom': image,tag=self.build(self.c['apps'])
         else:
             image=self.c['image']; valid(tag,r'v(?:1[6-9]|[2-9][0-9])\.\d+\.\d+'); run('docker','pull',image+':'+tag)
-        self.site('set-maintenance-mode','on'); self.dc('stop','frontend','scheduler','queue-short','queue-long','websocket'); self.backup(); write(self.root/'previous.json',json.dumps(self.c)); self.c.update(image=image,tag=tag); self.save(); self.dc('up','-d','backend'); self.site('migrate'); self.site('set-maintenance-mode','off'); self.dc('up','-d')
+        record=dict(action='image_update',site=self.c['site'],site_changed=False,target=tag)
+        with self.maintenance(record):
+            self.operation_record(record,phase='image_switch')
+            write(self.root/'previous.json',json.dumps(self.c))
+            self.c.update(image=image,tag=tag)
+            self.save()
+            self.dc('up','-d','--no-deps','backend')
+            self.operation_record(record,phase='migrate',site_changed=True)
+            self.site('migrate')
 
 def main():
-    p=argparse.ArgumentParser(description='Frappe Docker Manager '+VERSION); p.add_argument('--version',action='version',version='Frappe Docker Manager '+VERSION); p.add_argument('--root',default=os.environ.get('FDM_ROOT','~/gitops/frappe')); p.add_argument('--lock-timeout',type=lock_timeout,default=30,help='操作锁等待秒数（默认 30）'); p.add_argument('--debug',action='store_true',help='显示异常调用位置（不输出命令参数）'); sub=p.add_subparsers(dest='cmd',required=True); sub.add_parser('doctor')
+    global COMMAND_TIMEOUT
+    p=argparse.ArgumentParser(description='Frappe Docker Manager '+VERSION)
+    p.add_argument('--version',action='version',version='Frappe Docker Manager '+VERSION)
+    p.add_argument('--root',default=os.environ.get('FDM_ROOT','~/gitops/frappe'))
+    p.add_argument('--lock-timeout',type=lock_timeout,default=30,help='操作锁等待秒数（默认 30）')
+    p.add_argument('--debug',action='store_true',help='显示异常调用位置（不输出命令参数）')
+    p.add_argument('--command-timeout',type=command_timeout,default=os.environ.get('FDM_COMMAND_TIMEOUT','3600'),help='每条部署外部命令的超时秒数，默认 3600')
+    sub=p.add_subparsers(dest='cmd',required=True)
+    sub.add_parser('history',help='查看最近命令事件').add_argument('--limit',type=event_limit,default=20)
+    sub.add_parser('doctor').add_argument('--lock-only',action='store_true')
+    sub.add_parser('acknowledge',help='确认已人工核查中断的操作').add_argument('id')
     i=sub.add_parser('install'); i.add_argument('--mode',choices=['official','custom','persistent'],default='official')
     for n in ['start','stop','restart','status','backup','list','available','version']: sub.add_parser(n)
     for n in ['app-install','app-uninstall']: sub.add_parser(n).add_argument('apps',nargs='+')
@@ -727,68 +1038,90 @@ def main():
     add=reg.add_parser('add'); add.add_argument('name'); add.add_argument('url')
     reg.add_parser('remove').add_argument('name')
     for action in ('releases','branches','search'): actions.add_parser(action).add_argument('name')
-    sub.add_parser('migrate'); sub.add_parser('recover',help='仅恢复有完整基线且未进入站点安装的失败操作')
+    sub.add_parser('migrate'); sub.add_parser('recover',help='恢复满足安全检查的安装或更新服务')
     sub.add_parser('check-update',help='检查 GitHub 工具版本')
     su=sub.add_parser('self-update',help='从 GitHub 更新工具'); su.add_argument('--yes',action='store_true')
-    a=p.parse_args();
+    a=p.parse_args()
+    COMMAND_TIMEOUT=a.command_timeout
     if a.cmd in ('check-update','self-update'): return self_update(a.cmd=='check-update',getattr(a,'yes',False))
     if a.cmd=='verify-backup':
         _,batch,roles=verify_backup(a.folder); print('校验通过: '+batch); print(json.dumps(roles,ensure_ascii=False,indent=2)); return
     root=P(a.root).expanduser().resolve(); root.mkdir(parents=True,mode=0o700,exist_ok=True)
     os.umask(0o077)
-    if a.cmd=='doctor': return doctor(root)
-    with operation_lock(root,a.lock_timeout,shared=a.cmd in ('status','list','available','version')):
-        load_registry(root)
-        if a.cmd=='app' and a.action=='search':
-            urls=online_search(a.name)
-            print('\n'.join(urls) if urls else '未找到同名公开仓库')
-            return
-        if a.cmd=='app' and a.action=='registry': return registry_command(root,a.registry_action,getattr(a,'name',None),getattr(a,'url',None))
-        if a.cmd=='app' and a.action in ('releases','branches'):
-            if a.name not in CAT: raise ValueError('未知 APP: '+a.name)
-            url=CAT[a.name][0]
-            if a.action=='releases': print('\n'.join(stable_tags(url)))
-            else: print(run('git','ls-remote','--heads',url,capture=True),end='')
-            return
-        m=Manager(root)
-        if a.cmd=='install': return m.install(a.mode)
-        if not m.c: raise ValueError('尚未初始化')
-        if a.cmd in ['start','stop','restart','status']: return m.dc(*{'start':['up','-d'],'stop':['stop'],'restart':['restart'],'status':['ps']}[a.cmd])
-        if a.cmd=='app':
-            names=a.names
-            if a.latest and (a.action!='install' or a.ref): raise ValueError('--latest 仅用于安装且不可与 --ref 同用')
-            if a.all and a.action=='update': names=[n for n,r in m.revisions().items() if not r.startswith('image:')]
-            if not names: raise ValueError('请指定 APP')
-            if m.c['mode']!='persistent' and a.action in ('install','uninstall'):
-                if a.ref or a.latest or any('@' in n for n in names): raise ValueError('镜像模式不支持指定 APP 版本')
-                return m.image_app(a.action,names)
-            if a.action=='install': names=normalize_install_sources(root,names)
-            return m.dynamic(a.action,names,a.ref,a.dirty)
-        if a.cmd=='recover': return m.recover()
-        if a.cmd=='migrate':
-            with m.maintenance(): m.site('migrate')
-            return
-        if a.cmd=='backup': return m.backup()
-        if a.cmd=='restore': return m.restore(a.folder,a.dry_run)
-        if a.cmd=='update':
-            if m.c['mode']=='persistent': return m.dynamic('update',[n for n,r in m.revisions().items() if not r.startswith('image:')])
-            return m.update(a.tag)
-        if a.cmd=='list': return m.site('list-apps')
-        if a.cmd=='available': return m.dc('exec','-T','backend','ls','apps')
-        if a.cmd=='version': return m.bench('version')
-        if a.cmd=='app-install':
-            if m.c['mode']=='persistent':
-                if len(a.apps)==2 and re.match(r'^(version-|v[0-9])',a.apps[1]): return m.dynamic('install',[a.apps[0]],a.apps[1])
-                return m.dynamic('install',a.apps)
-            return m.image_app('install',a.apps)
-        if a.cmd=='app-uninstall':
-            if m.c['mode']=='persistent': return m.dynamic('uninstall',a.apps)
-            return m.image_app('uninstall',a.apps)
+    if a.cmd=='history': return history(root,a.limit)
+    if a.cmd=='doctor': return doctor(root,a.lock_only)
+    if a.cmd=='restore' and a.dry_run:
+        with operation_lock(root,a.lock_timeout,shared=True):
+            return dispatch(root,a)
+    readonly=a.cmd in ('status','list','available','version') or (
+        a.cmd=='app' and (a.action in ('search','releases','branches') or
+                          (a.action=='registry' and a.registry_action=='list')))
+    with operation_lock(root,a.lock_timeout,shared=readonly):
+        if a.cmd=='acknowledge':
+            return acknowledge(root,a.id)
+        name='app '+a.action if a.cmd=='app' else a.cmd
+        with tracked(root,name,readonly):
+            return dispatch(root,a)
+
+
+def dispatch(root,a):
+    load_registry(root)
+    if a.cmd=='app' and a.action=='search':
+        urls=online_search(a.name)
+        print('\n'.join(urls) if urls else '未找到同名公开仓库')
+        return
+    if a.cmd=='app' and a.action=='registry': return registry_command(root,a.registry_action,getattr(a,'name',None),getattr(a,'url',None))
+    if a.cmd=='app' and a.action in ('releases','branches'):
+        if a.name not in CAT: raise ValueError('未知 APP: '+a.name)
+        url=CAT[a.name][0]
+        if a.action=='releases': print('\n'.join(stable_tags(url)))
+        else: print(run('git','ls-remote','--heads',url,capture=True),end='')
+        return
+    m=Manager(root)
+    if a.cmd=='install': return m.install(a.mode)
+    if not m.c: raise ValueError('尚未初始化')
+    if a.cmd in ['start','stop','restart','status']: return m.dc(*{'start':['up','-d'],'stop':['stop'],'restart':['restart'],'status':['ps']}[a.cmd])
+    if a.cmd=='app':
+        names=a.names
+        if a.latest and (a.action!='install' or a.ref): raise ValueError('--latest 仅用于安装且不可与 --ref 同用')
+        if a.all and a.action=='update': names=[n for n,r in m.revisions().items() if not r.startswith('image:')]
+        if not names: raise ValueError('请指定 APP')
+        if m.c['mode']!='persistent' and a.action in ('install','uninstall'):
+            if a.ref or a.latest or any('@' in n for n in names): raise ValueError('镜像模式不支持指定 APP 版本')
+            return m.image_app(a.action,names)
+        if a.action=='install': names=normalize_install_sources(root,names)
+        return m.dynamic(a.action,names,a.ref,a.dirty)
+    if a.cmd=='recover': return m.recover()
+    if a.cmd=='migrate':
+        m.app_site()
+        with m.maintenance(): m.site('migrate')
+        return
+    if a.cmd=='backup': return m.backup()
+    if a.cmd=='restore': return m.restore(a.folder,a.dry_run)
+    if a.cmd=='update':
+        if m.c['mode']=='persistent': return m.dynamic('update',[n for n,r in m.revisions().items() if not r.startswith('image:')])
+        return m.update(a.tag)
+    if a.cmd=='list': return m.site('list-apps')
+    if a.cmd=='available': return m.dc('exec','-T','backend','ls','apps')
+    if a.cmd=='version': return m.bench('version')
+    if a.cmd=='app-install':
+        if m.c['mode']=='persistent':
+            if len(a.apps)==2 and re.match(r'^(version-|v[0-9])',a.apps[1]): return m.dynamic('install',[a.apps[0]],a.apps[1])
+            return m.dynamic('install',a.apps)
+        return m.image_app('install',a.apps)
+    if a.cmd=='app-uninstall':
+        if m.c['mode']=='persistent': return m.dynamic('uninstall',a.apps)
+        return m.image_app('uninstall',a.apps)
 if __name__=='__main__':
     try:
         result=main()
         if isinstance(result,int): sys.exit(result)
-    except (ValueError,RuntimeError,OSError,subprocess.CalledProcessError,subprocess.TimeoutExpired) as e:
+    except KeyboardInterrupt:
+        print('操作中断，请运行 fdm doctor 核实状态。',file=sys.stderr)
+        sys.exit(130)
+    except (ValueError,RuntimeError,OSError,KeyError,subprocess.CalledProcessError,subprocess.TimeoutExpired) as e:
+        if isinstance(e,subprocess.TimeoutExpired):
+            print('命令超时，容器内任务可能仍在执行。请先运行 fdm doctor，勿立即重试。',file=sys.stderr)
         if '--debug' in sys.argv:
             import traceback
             for frame in traceback.extract_tb(e.__traceback__):

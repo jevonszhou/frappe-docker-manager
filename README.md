@@ -1,6 +1,68 @@
-# Frappe Docker Manager v0.2.13-alpha
+# Frappe Docker Manager v0.2.15-alpha
 
 中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+
+## v0.2.15-alpha 运行检查
+
+在 Linux 测试机升级 CLI 后，先执行以下只读检查。未初始化时请用 `doctor --lock-only` 检查文件锁。
+
+```sh
+fdm --version
+fdm doctor --lock-only
+fdm --command-timeout 30 doctor
+fdm history --limit 20
+```
+
+- `doctor` 尝试立即获取独占锁，显示最近维护状态和待确认操作，检查 backend、frontend、scheduler、两个队列、websocket、MariaDB 和两个 Redis 服务。一次性 configurator 不参与。缺失、停止、声明了健康检查但尚未健康的副本都会报错。未配置健康检查的容器只验证 running。
+- 服务正常时检查站点配置中的维护标记，并通过本机发布端口携带站点 Host 请求 `/api/method/ping`。预期 HTTP 200 和 message=pong。超时 5 秒。检查不经过外部反向代理，不覆盖静态资源、后台任务和登录。检查失败返回非零。锁被占用时只报告锁和可见的写操作记录。
+- 维护结束前，轮询 backend 和此前运行的受管服务，每 2 秒检查一次，等待窗口 60 秒。单次 Compose 调用另受命令超时限制。此时站点可能仍在维护模式，因此 HTTP 检查由后续 doctor 执行。
+- `--lock-timeout` 控制等待部署锁的时间。全局参数 `--command-timeout 7200` 或环境变量 `FDM_COMMAND_TIMEOUT=7200` 控制每条部署 Git、Docker 或 Bench 外部命令，默认 3600 秒，范围 1 至 86400。大库备份、迁移和构建请按实测时间预留余量。工具自更新子命令独立限时 180 秒。交互输入和整个流程没有总时限。
+- `events.jsonl` 追加记录命令类别、编号、PID、时间、结果、耗时和异常类型，不记录参数、输出或异常正文。history 返回最近的事件行，一次操作通常有开始和结束两行。诊断、历史、离线校验、恢复预检和工具自更新不进入该日志。日志暂不自动轮转。维护详情仍在 operation.json 和 operations/ 中，编号与命令日志独立。
+
+### 命令中断后
+
+Docker 客户端退出时，容器里的 Bench、Git 或数据库任务仍可能继续。写操作启动前创建 pending.json。命令超时、Ctrl+C 或进程突然退出后，残留标记会阻止同一部署目录的新写操作。不要删除 .lock 或 pending.json，不要直接重跑迁移。
+
+1. 执行 `fdm doctor`、`fdm status`、`fdm history`。锁仍被占用时等待原操作结束。
+2. 检查容器进程、数据库任务、维护模式、最近操作的 failed_phase、备份和代码版本。若中断发生在数据库写入阶段，先确认数据一致性和恢复方案。
+3. 确认原任务已经停止且可安全继续后，执行 `fdm acknowledge 实际操作编号`，编号取自 doctor 的待确认操作。该命令只解除限制并记录确认，不执行恢复，也不修改维护状态。维护记录仍可能提示人工检查。
+4. 按实际故障恢复后再次运行 `fdm doctor`，并验证登录、附件、静态资源和后台任务。旧版 CLI 和手工 Docker 命令不识别该保护。
+
+## v0.2.14-alpha 测试指南
+
+已有部署只需升级 CLI。解压到独立目录，进入包含 install.sh 的目录后按照下方“环境与升级”执行。保留原部署目录、数据卷和配置。
+
+### 验证恢复预检
+
+将路径替换为含 manifest.json 的实际备份目录。第一条检查命令可离线运行，第二条需要运行中的 backend。
+
+```sh
+B="$HOME/gitops/frappe/backups/实际备份目录名"
+fdm verify-backup "$B"
+fdm restore "$B" --dry-run
+```
+
+预检核对批次、站点、镜像、持久化 APP 版本和当前站点与两份配置中的加密密钥。均未设置密钥时视为一致。预检不会停服、备份或覆盖数据库，也不证明 SQL 可以导入。实际恢复仍需输入站点名确认，设置维护模式并暂停原运行服务后，再创建安全备份。请只在隔离环境做实际恢复，并分别下载公开、私有附件比对内容。
+
+### 服务与失败处理
+
+- APP 操作、镜像更新、迁移和恢复前检查单站点及站点名。发现多个站点时停止。持久化模式仍不升级镜像内的 Framework。
+- 记录站点维护标记和运行中的 frontend、scheduler、queue-short、queue-long、websocket。成功时重启 backend，仅恢复上述原运行服务，检查运行状态并还原维护标记。不会启动上次故障中已停掉的服务。镜像更新时原已停止的服务需要后续重新创建才能切换镜像。
+- 备份或恢复文件复制失败时尝试恢复原状态。已调用数据库恢复或迁移后失败，尝试维持维护模式并停止相关服务。检查安全备份路径、失败阶段和服务状态。不要直接关闭维护模式或重复迁移。
+- 持久化 APP 更新在 Git 阶段失败且尚未进入依赖或站点变更时，会核对工作区、原分支和提交。条件允许时切回原版本，重新应用本次 stash 并保留 stash 副本。恢复服务前校验版本、站点 APP 清单和 Python 依赖。更新成功时不会自动应用 stash。
+- 工作区冲突、暂存结果不明、批量更新已开始变更依赖、更新构建或迁移失败时，保留现场供人工检查。没有通用数据库、Python 或 Node 环境回滚。断电和强制终止可能绕过清理。
+- `fdm recover` 可重试符合条件的失败安装服务恢复，或重试已确认 Git 回退且未改依赖、数据库的更新服务恢复。只处理最近记录，不重放数据库恢复，不强制覆盖本地文件。
+
+### 查看操作记录
+
+```sh
+cd ~/gitops/frappe
+python3 -m json.tool operation.json
+ls -lt operations/ | head
+fdm status
+```
+
+进入维护流程时生成编号，operation.json 为最近记录，operations/ 下保存各次记录。预检取消和只读命令不刷新记录。关注 failed_phase、current_app、backup、events、manual_check 和 isolation_errors。如出现隔离错误，需现场核对服务与维护状态。recovered 仅表示已尝试恢复服务，原命令仍失败。请验证登录、静态资源、后台任务和业务数据。历史记录暂不自动清理。
 
 ## 环境与升级
 
@@ -119,7 +181,7 @@ fdm restart
 
 停机前完成动态依赖计划，变更前备份数据库、文件及配置。Git ref 获取后核对 commit。更新本地修改默认询问，`--dirty stash` 保存跟踪及未跟踪文件，不自动恢复；`backup` 是 stash 别名，不是独立归档。记录在 `code-backups`，stash 本体在 Git 仓库。备份包含 SHA256 清单，恢复仅支持相同站点、镜像、APP 版本及加密密钥。另做独立离线备份。
 
-`fdm doctor` 检查锁；`--lock-timeout 120` 调整等待；`--debug` 输出异常调用位置。交互仍持锁，不要删除 `.lock`。失败可能保留维护模式及停止的服务，检查 `operation.json`、站点 APP、依赖和迁移状态后人工恢复，不自动回滚。不要删除数据卷。密码保存在本地权限受限配置，不提交运行目录。
+`fdm doctor --lock-only` 检查锁；`--lock-timeout 120` 调整等待；`--debug` 输出异常调用位置。交互仍持锁，不要删除 `.lock`。失败可能保留维护模式及停止的服务，检查 `operation.json`、站点 APP、依赖和迁移状态后人工恢复，仅支持上文所列的受限回退。不要删除数据卷。密码保存在本地权限受限配置，不提交运行目录。
 
 ### v0.2.12-alpha 安装失败恢复
 
@@ -132,7 +194,7 @@ fdm status
 fdm list
 ```
 
-`recover` 仅适用于具有新版完整基线的失败安装记录，不适用于旧版记录、更新、卸载或已开始站点安装的操作。旧版失败需人工确认站点 APP、依赖、原版本及迁移状态，确认无未完成变更后执行 `fdm start`、`fdm restart`，再用 `docker exec -u frappe frappe-backend-1 bench --site frappe.local set-maintenance-mode off`（容器及站点名按实际修改）。检查网页与日志。修复上游构建问题后可重新执行原安装命令，复用源码；尚无独立 `--resume`。不要删除数据卷。
+v0.2.12 的安装恢复规则仍适用，更新恢复范围见上文。旧版失败需人工确认站点 APP、依赖、原版本及迁移状态，确认无未完成变更后执行 `fdm start`、`fdm restart`，再用 `docker exec -u frappe frappe-backend-1 bench --site frappe.local set-maintenance-mode off`（容器及站点名按实际修改）。检查网页与日志。修复上游构建问题后可重新执行原安装命令，复用源码；尚无独立 `--resume`。不要删除数据卷。
 
 ## 版本记录
 
@@ -154,12 +216,32 @@ fdm list
 
 ## 测试与限制
 
-`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Docker 集成测试、自动回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。GitHub 尚未发布。
+`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Docker 集成测试、完整环境回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。GitHub 尚未发布。
 
 ### v0.2.13-alpha：备份恢复安全修复
 
 - 修复公开附件后缀误匹配私有附件的问题；数据库、公开附件、私有附件及批次配置必须同批次。
 - 新备份只复制本次新增文件，生成 V2 manifest；旧清单仍可验证，最新批次缺件时拒绝恢复，不静默回退。
 - 仅使用清单登记且 SHA256 匹配的普通文件；检查 gzip、tar 可读性及危险归档路径/链接。
-- `fdm verify-backup PATH` 离线检查清单及归档；`fdm restore PATH --dry-run` 预览并检查站点、镜像和 APP 版本，不执行恢复。实际恢复另检查加密密钥。
+- `fdm verify-backup PATH` 离线检查清单及归档；`fdm restore PATH --dry-run` 预览并检查站点、镜像和 APP 版本，不执行恢复。自 v0.2.14-alpha 起预检也检查加密密钥。
 - 仅支持当前标准 `.sql.gz`、`.tar` 命名格式；真实 Docker 恢复及附件内容隔离仍需测试。请先在隔离测试站点验证，不要直接覆盖生产数据。
+
+## 生产版验收计划
+
+| 阶段 | 进入下一阶段前的验证重点 |
+| --- | --- |
+| v0.2.15-alpha | Linux 并发锁、超时中断、异常日志、Compose 服务恢复、真实站点 ping |
+| v0.2.16-alpha | APP 标签与依赖约束、版本冲突、资源构建和前端访问 |
+| v0.2.17-alpha | 定时和异地备份、保留策略、备份损坏与隔离恢复演练 |
+| v0.2.18-alpha | APP 回退、依赖及数据库变动边界、失败历史和人工恢复 |
+| v0.3.0-alpha | 模块化、安装升级兼容、持久化 Bench 核心升级演练 |
+| v0.3.1-alpha | 多站点隔离、迁移、克隆及密钥与附件一致性 |
+| v0.4.0-beta | 真实 Frappe 环境端到端测试、故障注入、重复升级和稳定性验证 |
+| v1.0.0 | 前述验证通过，记录支持矩阵、已知限制和可复现的恢复流程后发布 |
+
+Linux 测试环境安装 packaging 后执行以下命令。第二项会拉取 Alpine 镜像并创建随机项目名的临时容器，仅验证 Compose 状态解析和服务生命周期。请另用隔离的 Frappe 部署验证真实站点。
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -p compose_smoke.py -v
+```

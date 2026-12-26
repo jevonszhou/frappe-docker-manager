@@ -1,13 +1,29 @@
 name: CI
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ['3.11', '3.12', '3.13']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
       - run: python -m pip install packaging
       - run: python -m unittest discover -s tests -v
       - run: python fdm.py --help
+      - run: sh -n install.sh && bash -n manage-runtime.sh
+      - name: Test isolated CLI install and lock
+        run: |
+          export HOME="$(mktemp -d)"
+          sh install.sh
+          "$HOME/.local/bin/fdm" doctor --lock-only
+          "$HOME/.local/bin/fdm" app registry list
+      - name: Compose service lifecycle
+        if: matrix.python == '3.12'
+        run: python -m unittest discover -s tests -p compose_smoke.py -v

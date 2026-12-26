@@ -1,4 +1,5 @@
-import unittest,tempfile,pathlib
+from contextlib import nullcontext
+import unittest,tempfile,pathlib,os
 from fdm import valid,write,digest
 class Tests(unittest.TestCase):
     def test_valid(self):
@@ -6,7 +7,10 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError): valid('../x',r'[a-z.]+')
     def test_write(self):
         with tempfile.TemporaryDirectory() as d:
-            p=pathlib.Path(d)/'state.json'; write(p,'abc'); self.assertEqual(p.stat().st_mode & 0o777,0o600); self.assertEqual(digest(p),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+            p=pathlib.Path(d)/'state.json'; write(p,'abc')
+            if os.name=='posix':
+                self.assertEqual(p.stat().st_mode & 0o777,0o600)
+            self.assertEqual(digest(p),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
 
 class ReleaseTests(unittest.TestCase):
     def test_crm(self):
@@ -41,6 +45,14 @@ class RequirementsTests(unittest.TestCase):
         from fdm import requirements_args
         with self.assertRaises(ValueError): requirements_args('Options:\n  --apple TEXT','crm')
 
+class TimeoutTests(unittest.TestCase):
+    def test_timeout_validation(self):
+        import argparse
+        from fdm import lock_timeout
+        for x in ('-1','nan','inf','3601'):
+            with self.assertRaises(argparse.ArgumentTypeError): lock_timeout(x)
+
+@unittest.skipUnless(os.name=='posix','requires flock')
 class LockTests(unittest.TestCase):
     def test_exclusive_conflict_and_release(self):
         from fdm import operation_lock, LockTimeout
@@ -76,11 +88,6 @@ class LockTests(unittest.TestCase):
                 with operation_lock(root,3): pass
             finally:
                 proc.wait(timeout=5); proc.stdout.close()
-    def test_timeout_validation(self):
-        from fdm import lock_timeout
-        import argparse
-        for x in ('-1','nan','inf','3601'):
-            with self.assertRaises(argparse.ArgumentTypeError): lock_timeout(x)
 
 class DependencyMetadataTests(unittest.TestCase):
     def test_metadata(self):
@@ -150,7 +157,7 @@ class SiteSelectionTests(unittest.TestCase):
     def test_image_install_no_input(self):
         from unittest.mock import patch
         m=self.manager()
-        with patch.object(m,'exec',return_value='frappe.local\n'),patch.object(m,'backup'),patch.object(m,'site') as site,patch('builtins.input',side_effect=AssertionError):
+        with patch.object(m,'exec',return_value='frappe.local\n'),patch.object(m,'maintenance',return_value=nullcontext()),patch.object(m,'operation_record'),patch.object(m,'site') as site,patch('builtins.input',side_effect=AssertionError):
             m.image_app('install',['hrms']); site.assert_called_once_with('install-app','hrms')
     def test_uninstall_yes_no(self):
         from unittest.mock import patch
@@ -158,7 +165,7 @@ class SiteSelectionTests(unittest.TestCase):
         with patch.object(m,'exec',return_value='frappe.local\n'),patch.object(m,'backup') as backup,patch.object(m,'site') as site,patch('fdm.sys.stdin.isatty',return_value=True),patch('builtins.input',return_value='n'):
             with self.assertRaises(ValueError): m.image_app('uninstall',['hrms'])
             backup.assert_not_called(); site.assert_not_called()
-        with patch.object(m,'exec',return_value='frappe.local\n'),patch.object(m,'backup'),patch.object(m,'site') as site,patch('fdm.sys.stdin.isatty',return_value=True),patch('builtins.input',return_value='y'):
+        with patch.object(m,'exec',return_value='frappe.local\n'),patch.object(m,'maintenance',return_value=nullcontext()),patch.object(m,'operation_record'),patch.object(m,'site') as site,patch('fdm.sys.stdin.isatty',return_value=True),patch('builtins.input',return_value='y'):
             m.image_app('uninstall',['hrms']); site.assert_called_once_with('uninstall-app','hrms','--yes')
 
 class RegistryTests(unittest.TestCase):
@@ -229,6 +236,7 @@ class ToolUpdateTests(unittest.TestCase):
         from fdm import tool_version
         self.assertEqual(tool_version('VERSION="0.2.12-alpha"'),'0.2.12-alpha')
         with self.assertRaises(ValueError): tool_version('VERSION="bad"')
+    @unittest.skipUnless(os.name=='posix','requires flock and sh')
     def test_local_git_update(self):
         import fdm, subprocess, os
         from unittest.mock import patch
@@ -236,7 +244,7 @@ class ToolUpdateTests(unittest.TestCase):
             home=pathlib.Path(d); upstream=home/'upstream'; upstream.mkdir()
             def git(*args): subprocess.run(['git','-C',str(upstream),*args],check=True,stdout=subprocess.DEVNULL)
             git('init','-b','main'); git('config','user.name','test'); git('config','user.email','test@example.com')
-            (upstream/'fdm.py').write_text('VERSION="0.2.14-alpha"\n')
+            (upstream/'fdm.py').write_text('VERSION="99.0.0-alpha"\n')
             (upstream/'install.sh').write_text('printf installed > "$HOME/marker"\n')
             git('add','.'); git('commit','-m','test')
             with patch.object(fdm,'TOOL_REPO',str(upstream)),patch.dict(os.environ,{'HOME':d}):

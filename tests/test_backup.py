@@ -45,8 +45,70 @@ class BackupTests(unittest.TestCase):
         (self.root/self.roles['database']).write_bytes(b'bad'); self.manifest()
         with self.assertRaises(ValueError): verify_backup(self.root)
     def test_dry_run(self):
-        m=Manager(self.root); m.c=dict(site='frappe.local',image='frappe/erpnext',tag='v16.64.0',mode='official'); m.dc=Mock(); m.site=Mock(); m.backup=Mock(); m.restore(self.root,True); m.dc.assert_not_called(); m.site.assert_not_called(); m.backup.assert_not_called()
+        m=Manager(self.root); m.c=dict(site='frappe.local',image='frappe/erpnext',tag='v16.64.0',mode='official'); m.dc=Mock(); m.site=Mock(); m.backup=Mock(); m.exec=Mock(side_effect=['frappe.local','{}']); m.restore(self.root,True); m.dc.assert_not_called(); m.site.assert_not_called(); m.backup.assert_not_called()
     def test_preflight_no_mutation(self):
         (self.root/self.roles['public_files']).unlink(); self.manifest(); m=Manager(self.root); m.dc=Mock(); m.site=Mock()
         with self.assertRaises(ValueError): m.restore(self.root)
         m.dc.assert_not_called(); m.site.assert_not_called()
+    def manager(self):
+        m=Manager(self.root)
+        m.c=dict(site='frappe.local',image='frappe/erpnext',tag='v16.64.0',mode='official',db_password='never-log-this')
+        m.app_site=Mock()
+        m.exec=Mock(return_value='{}')
+        m.dc=Mock(return_value='backend frontend')
+        m.health=Mock(return_value=[])
+        m.site=Mock()
+        m.backup=Mock(return_value=self.root/'checkpoint')
+        return m
+
+    def test_key_mismatch_before_prompt(self):
+        for preview in (True,False):
+            m=self.manager()
+            m.exec.return_value='{"encryption_key":"different"}'
+            with self.assertRaisesRegex(ValueError,'密钥'): m.restore(self.root,preview)
+            m.site.assert_not_called()
+            m.dc.assert_not_called()
+            m.backup.assert_not_called()
+
+    def test_inconsistent_config_copies(self):
+        m=self.manager()
+        (self.root/'site_config.json').write_text('{"encryption_key":"x"}')
+        self.manifest(True)
+        with self.assertRaisesRegex(ValueError,'密钥'): m.restore(self.root,True)
+
+    def test_key_changed_after_prompt(self):
+        from unittest.mock import patch
+        m=self.manager()
+        m.exec.side_effect=['{}','{"encryption_key":"new"}']
+        with patch('builtins.input',return_value='frappe.local'), self.assertRaisesRegex(ValueError,'密钥'):
+            m.restore(self.root)
+        m.site.assert_not_called()
+
+    def test_restore_success(self):
+        from unittest.mock import patch,call
+        m=self.manager()
+        with patch('builtins.input',return_value='frappe.local'): m.restore(self.root)
+        args=next(c.args for c in m.site.call_args_list if c.args[0]=='restore')
+        for opt,key in [('--with-public-files','public_files'),('--with-private-files','private_files')]:
+            self.assertEqual(Path(args[args.index(opt)+1]).name,self.roles[key])
+        self.assertIn(call('start','frontend'),m.dc.call_args_list)
+        self.assertEqual(m.site.call_args_list[-1],call('set-maintenance-mode','off'))
+        self.assertEqual(json.loads((self.root/'operation.json').read_text())['status'],'completed')
+
+    def test_restore_failure_points(self):
+        from unittest.mock import patch,call
+        for phase in ('copy','restore','migrate'):
+            m=self.manager()
+            def simulate(*args,**kwargs):
+                if args[0]==phase or (phase=='copy' and args[0]=='cp'): raise RuntimeError('never-log-this')
+                return 'frontend backend'
+            m.dc.side_effect=m.site.side_effect=simulate
+            with patch('builtins.input',return_value='frappe.local'),self.assertRaises(RuntimeError): m.restore(self.root)
+            raw=(self.root/'operation.json').read_text()
+            self.assertNotIn('never-log-this',raw)
+            record=json.loads(raw)
+            self.assertEqual(record['failed_phase'],phase)
+            self.assertEqual(record['site_changed'],phase!='copy')
+            self.assertEqual(record['backup'],str(self.root/'checkpoint'))
+            self.assertEqual(call('start','frontend') in m.dc.call_args_list,phase=='copy')
+            self.assertEqual(call('set-maintenance-mode','off') in m.site.call_args_list,phase=='copy')

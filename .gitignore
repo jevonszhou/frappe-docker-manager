@@ -6,3 +6,10 @@ previous.json
 backups/
 upstream/
 apps.json
+operations/
+operation.json
+code-backups/
+registry.json
+pending.json
+events.jsonl
+.lock
