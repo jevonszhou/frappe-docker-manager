@@ -1,6 +1,95 @@
-# Frappe Docker Manager v0.2.16-alpha
+# Frappe Docker Manager v0.2.17-alpha
 
 中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+
+## v0.2.17-alpha 站点备份与恢复
+
+已有部署请在解压后的源码目录执行 `sh install.sh` 更新 CLI。升级 CLI 不会启用定时任务或自动清理。先在隔离的 Debian 测试站点验证。
+
+### 创建并核查本地备份
+
+```sh
+fdm --version
+fdm doctor
+fdm backup
+fdm backup list
+fdm backup show latest
+fdm backup list --verify
+fdm restore latest --dry-run
+```
+
+默认目录为 `~/gitops/frappe/backups/`。列表第一列是 FDM 目录编号，按生成时的纳秒时间戳倒序。show 和 restore 支持编号或 latest。latest 选择最新目录，可能是维护前的保护备份。遇到损坏的最新批次会报错，不会自动选择更旧的批次。list 默认只读取清单和文件大小，--verify 逐批核对哈希和归档，较大备份耗时较长。show 校验后提供 APP 列表、文件大小和 SHA-256。
+
+| V3 内容 | 校验和使用方式 |
+| --- | --- |
+| 数据库 SQL.gz、公开附件 tar、私有附件 tar | 从本次 Bench 输出的同一批次取得，完整读取归档，恢复时分别传递 |
+| Bench 站点配置备份、当前 site_config.json | 核对加密密钥，不自动覆盖目标配置 |
+| common_site_config.json | 留作人工重建环境时参考，不自动替换共享配置 |
+| installed-apps.json、持久化模式的 apps-lock.json | 恢复前核对 APP 清单和持久化源码版本 |
+| manifest.json | 记录站点、镜像、部署模式、备份类型、批次、工具版本和文件哈希 |
+
+新备份在隐藏暂存目录校验成功后才改名发布。旧 V1/V2 清单仍可校验和恢复。备份包含凭据和加密密钥，默认没有额外加密。请限制目录访问、启用存储加密并单独保管离线副本。校验用于发现损坏，不能证明来源可信。
+
+这是站点级备份，不包含镜像、Git 工作区、未提交修改、整个 Bench 卷或宿主机配置。日常备份不暂停业务，跨数据库和文件的严格一致性需在业务停止写入时验证。备份成功不代表已完成恢复演练。
+
+### 复制到异地 NAS
+
+先在 Linux 挂载异地 NAS 共享，例如挂载到 `/mnt/nas`。以下示例假设该路径本身就是挂载点。首次使用时选择一个专属空目录，确认挂载后再初始化。
+
+```sh
+DEST=/mnt/nas/fdm-frappe
+mountpoint -q /mnt/nas && mkdir -p "$DEST" && fdm backup init-target "$DEST"
+```
+
+确认初始化成功后，在同一终端执行以下命令。
+
+```sh
+fdm backup copy latest --offsite "$DEST"
+fdm backup run --offsite "$DEST"
+fdm backup list --from-dir "$DEST" --verify
+fdm restore latest --from-dir "$DEST" --dry-run
+```
+
+copy 复制已有编号，run 创建新备份后复制。目标必须是已初始化的绝对路径，并与部署目录分离。复制前检查 .fdm-target，定时任务还会核对初始化时的标识。不要在挂载缺失时重新初始化。FDM 不负责挂载或判断物理位置，普通本地目录也可以用于模拟。此版本不直接连接 S3 或 SSH。
+
+异地副本在目标文件系统内暂存并复验后发布。同名同内容可重复验证，同名冲突停止。复制失败会返回非零，保留本地备份并跳过本轮清理。恢复挂载后使用原编号重试 copy。网络文件系统阻塞时间受系统挂载选项影响。
+
+### 本地保留策略
+
+```sh
+fdm backup prune --keep 7 --days 30
+fdm backup prune --keep 7 --days 30 --offsite "$DEST"
+```
+
+prune 默认只预览。核实清单后才使用 `fdm backup prune --keep 7 --days 30 --offsite "$DEST" --apply` 执行删除。最新 7 个普通备份与最近 30 天的备份全部保留，只有同时超出数量和时间范围的批次才可能删除。单独使用 --keep 时仅按数量保留。--days 必须配合 --keep。
+
+- 仅管理当前站点的本地 V3 手工和定时备份。旧清单、维护保护备份 checkpoint、异地副本和容器内的 Bench 原生备份不参与删除。请单独配置 NAS 保留策略并监控磁盘。
+- 指定 --offsite 时，缺少异地副本的批次继续保留，副本损坏或不一致时停止。未指定时不核查异地副本。归档损坏、V3 目录多出文件或存在异常链接时停止清理。
+- **run 或 schedule 带 --keep 会在成功备份后实际清理**，无需 --apply。不希望自动删除时省略 --keep 和 --days。意外中断留下的 .building-、.copy-、.pruning- 目录不作为恢复点，请先核实再处理。
+
+### 每日定时备份
+
+使用执行部署的同一个 Linux 用户，确保 `~/.local/bin/fdm` 已安装，用户级 systemd 可用且有 Docker 权限。先手动验证备份和挂载。以下示例每天按服务器当地时间 02:30 创建并复制备份，默认不删除。
+
+```sh
+fdm backup schedule --at 02:30 --offsite "$DEST"
+fdm backup status
+```
+
+需要自动保留策略时，重新执行 `fdm backup schedule --at 02:30 --offsite "$DEST" --keep 7 --days 30` 覆盖同一部署目录的计划。省略 --offsite 可只备份到本地。运行时等待部署锁最多 300 秒，未获得锁时本轮失败。可在 backup 前设置 --command-timeout，配置时的值会写入任务。Persistent=true 允许定时器重新激活时补跑错过的任务。
+
+通过 `systemctl --user list-timers --all` 确认下次运行时间，通过 `journalctl --user -u 'fdm-backup-*.service' -n 100` 检查执行日志。无人登录时需要持续运行用户服务管理器，可由管理员按需启用 `loginctl enable-linger 用户名`。使用 `fdm backup unschedule` 移除当前部署的计划，保留备份数据。变更 CLI 安装路径或异地目标后应重新配置。
+
+### 恢复演练
+
+先用 show 确认编号，再在相同站点、镜像、APP、密钥的隔离测试环境预检。将下方 ID 替换为列表第一列的完整编号。
+
+```sh
+fdm backup show ID --from-dir "$DEST"
+fdm restore ID --from-dir "$DEST" --dry-run
+```
+
+实际覆盖使用 `fdm restore ID --from-dir "$DEST"`，本地恢复可省略 --from-dir，也支持原有绝对路径。需要输入站点名确认。程序重新校验源备份，在维护模式下创建保护备份，并对 V3 恢复文件核对容器内 sha256sum 后才调用 Bench。完成后执行 `fdm doctor`，验证登录、业务记录、公开图片、私有附件下载和后台任务。迁移失败时先核查 operation.json，避免直接重新覆盖。
 
 ## v0.2.16-alpha 测试指南
 
@@ -254,7 +343,7 @@ v0.2.12 的安装恢复规则仍适用，更新恢复范围见上文。旧版失
 ### v0.2.13-alpha：备份恢复安全修复
 
 - 修复公开附件后缀误匹配私有附件的问题；数据库、公开附件、私有附件及批次配置必须同批次。
-- 新备份只复制本次新增文件，生成 V2 manifest；旧清单仍可验证，最新批次缺件时拒绝恢复，不静默回退。
+- v0.2.13-alpha 只复制本次新增文件并生成 V2 manifest；旧清单仍可验证，最新批次缺件时拒绝恢复，不静默回退。
 - 仅使用清单登记且 SHA256 匹配的普通文件；检查 gzip、tar 可读性及危险归档路径/链接。
 - `fdm verify-backup PATH` 离线检查清单及归档；`fdm restore PATH --dry-run` 预览并检查站点、镜像和 APP 版本，不执行恢复。自 v0.2.14-alpha 起预检也检查加密密钥。
 - 仅支持当前标准 `.sql.gz`、`.tar` 命名格式；真实 Docker 恢复及附件内容隔离仍需测试。请先在隔离测试站点验证，不要直接覆盖生产数据。

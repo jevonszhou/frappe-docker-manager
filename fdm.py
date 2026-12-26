@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-import gzip, tarfile, ast, tempfile, tomllib, argparse, contextlib, getpass, json, os, re, subprocess, sys, time, pathlib, hashlib
+import shutil, gzip, tarfile, ast, tempfile, tomllib, argparse, contextlib, getpass, json, os, re, subprocess, sys, time, pathlib, hashlib
 if os.name == "posix":
     import fcntl
 P=pathlib.Path
-VERSION="0.2.16-alpha"
+VERSION="0.2.17-alpha"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -493,16 +493,311 @@ def select_backup(names, site):
     if missing: raise ValueError('最新批次缺件: '+batch+' '+', '.join(sorted(missing)))
     return batch,roles
 
+
+BACKUP_ID=r'[0-9]{8}-[0-9]{6}-[0-9]{19}'
+TARGET_MARKER='.fdm-target'
+
+
+def backup_root(manager):
+    path=manager.root/'backups'
+    if path.is_symlink(): raise ValueError('备份根目录不可为符号链接')
+    return path
+
+
+def backup_folders(base):
+    if not base.exists(): return []
+    return sorted((p for p in base.iterdir() if re.fullmatch(BACKUP_ID,p.name)),
+                  key=lambda p:int(p.name.rsplit('-',1)[1]),reverse=True)
+
+
+def resolve_backup(base, key):
+    if key=='latest':
+        folders=backup_folders(base)
+        if not folders: raise ValueError('没有备份')
+        folder=folders[0]
+    else:
+        if not re.fullmatch(BACKUP_ID,key): raise ValueError('备份编号无效')
+        folder=base/key
+    if folder.is_symlink() or not folder.is_dir(): raise ValueError('备份目录异常: '+folder.name)
+    return folder
+
+
+def list_backups(base,site,verify=False):
+    bad=0
+    for folder in backup_folders(base):
+        try:
+            resolve_backup(base,folder.name)
+            m=verify_backup(folder)[0] if verify else read_manifest(folder)
+            if m['site']!=site: raise ValueError('站点不匹配')
+            size=sum((folder/name).stat().st_size for name in m['files'])
+            print(folder.name,m.get('kind','legacy'),m['site'],m['image'],size,'bytes',
+                  '校验通过' if verify else '未深度校验')
+        except (OSError,ValueError,KeyError,TypeError,AttributeError):
+            print(folder.name,'异常，请单独核查')
+            bad+=1
+    if bad: raise ValueError(f'{bad} 个异常备份')
+
+
+def target_directory(manager, path, initialize=False, expected=None):
+    path=P(path).expanduser()
+    if not path.is_absolute() or path.is_symlink() or not path.is_dir():
+        raise ValueError('异地目标须为已存在的绝对目录')
+    path=path.resolve()
+    if path==manager.root or manager.root in path.parents or path in manager.root.parents:
+        raise ValueError('异地目录与部署目录不能重叠')
+    marker=path/TARGET_MARKER
+    if initialize:
+        if any(path.iterdir()): raise ValueError('请使用独立空目录初始化异地目标')
+        with marker.open('x') as f: f.write(os.urandom(16).hex())
+    if marker.is_symlink() or not marker.is_file(): raise ValueError('异地目标未初始化或挂载丢失')
+    token=marker.read_text().strip()
+    if not re.fullmatch('[a-f0-9]{32}',token) or (expected and token!=expected):
+        raise ValueError('异地目标标记不匹配')
+    return path,token
+
+
+def copy_backup(manager, folder, path, expected=None):
+    target,token=target_directory(manager,path,expected=expected)
+    m,_,_=verify_backup(folder)
+    if m['site']!=manager.c['site']: raise ValueError('备份站点不符')
+    dest=target/folder.name
+    if dest.exists() or dest.is_symlink():
+        if dest.is_symlink() or verify_backup(dest)[0]!=m:
+            raise ValueError('异地存在同名但内容不同的备份')
+        print('异地副本已校验:',dest)
+        return dest
+    with tempfile.TemporaryDirectory(dir=target,prefix='.copy-') as tmp:
+        stage=P(tmp)/'data'
+        stage.mkdir(mode=0o700)
+        for name in [*m['files'],'manifest.json']:
+            shutil.copyfile(folder/name,stage/name)
+        if verify_backup(stage)[0]!=m: raise ValueError('异地副本不一致')
+        target_directory(manager,path,expected=token)
+        if dest.exists() or dest.is_symlink(): raise ValueError('异地备份编号冲突')
+        stage.rename(dest)
+    print('异地备份已校验:',dest)
+    return dest
+
+
+def prune_backups(manager, keep, days, apply=False, offsite=None):
+    # Only fully verified ordinary v3 batches are managed. Never recursively delete.
+    if not keep or keep<1 or days<0: raise ValueError('至少保留一个备份，天数不能为负')
+    base=backup_root(manager)
+    remote=target_directory(manager,offsite)[0] if offsite else None
+    cutoff=time.time_ns()-days*86400*10**9
+    eligible=[]
+    for folder in backup_folders(base):
+        resolve_backup(base,folder.name)
+        m=read_manifest(folder)
+        if m['site']!=manager.c['site'] or m.get('schema_version')!=3: continue
+        if m.get('kind')=='checkpoint': continue
+        verify_backup(folder)
+        eligible.append((folder,m))
+    candidates=[]
+    for folder,m in eligible[keep:]:
+        if int(folder.name.rsplit('-',1)[1])>=cutoff: continue
+        if remote:
+            replica=remote/folder.name
+            if not replica.exists():
+                print('保留未复制批次:',folder.name)
+                continue
+            if replica.is_symlink() or verify_backup(replica)[0]!=m:
+                raise ValueError('异地副本不一致，停止清理')
+        candidates.append((folder,m))
+    for folder,m in candidates:
+        print('删除' if apply else '预览删除',folder.name)
+        if not apply: continue
+        resolve_backup(base,folder.name)
+        if read_manifest(folder)!=m: raise ValueError('清单已变更')
+        # Hide the batch before removing individual files so interruption cannot
+        # leave a visible half-deleted restore point.
+        retired=base/('.pruning-'+folder.name)
+        if retired.exists() or retired.is_symlink(): raise ValueError('存在未完成的清理目录')
+        folder.rename(retired)
+        for name in [*m['files'],'manifest.json']:
+            (retired/name).unlink()
+        retired.rmdir()
+    print('清理候选数量:',len(candidates))
+    return [p.name for p,_ in candidates]
+
+
+def read_manifest(folder):
+    manifest=folder/'manifest.json'
+    if manifest.is_symlink() or not manifest.is_file(): raise ValueError('缺少有效清单')
+    m=json.loads(manifest.read_text())
+    if not isinstance(m,dict) or m.get('schema_version',1) not in (1,2,3):
+        raise ValueError('未知备份清单版本')
+    if not isinstance(m.get('site'),str) or not isinstance(m.get('image'),str) or not isinstance(m.get('files'),dict):
+        raise ValueError('备份清单格式错误')
+    for name in m['files']:
+        if name in ('','.','..','manifest.json') or '/' in name or '\\' in name or P(name).name!=name:
+            raise ValueError('非法备份文件名')
+    return m
+
+
+def validate_v3(folder,m,roles):
+    if m.get('mode') not in ('official','custom','persistent') or m.get('kind') not in ('manual','scheduled','checkpoint'):
+        raise ValueError('备份类型错误')
+    if not re.fullmatch(BACKUP_ID,str(m.get('id',''))) or (re.fullmatch(BACKUP_ID,folder.name) and m['id']!=folder.name):
+        raise ValueError('备份编号不一致')
+    expected=set(roles.values())|{'site_config.json','common_site_config.json','installed-apps.json'}
+    if m['mode']=='persistent': expected.add('apps-lock.json')
+    if set(m['files'])!=expected or {p.name for p in folder.iterdir()}!=expected|{'manifest.json'}:
+        raise ValueError('备份目录存在缺件或额外文件')
+    def load(name):
+        return json.loads((folder/name).read_text())
+    configs=[load(n) for n in ('site_config.json',roles['site_config'],'common_site_config.json')]
+    if not all(isinstance(c,dict) for c in configs) or configs[0].get('encryption_key')!=configs[1].get('encryption_key'):
+        raise ValueError('站点配置或加密密钥不一致')
+    apps=load('installed-apps.json')
+    if not isinstance(apps,list) or 'frappe' not in apps or any(not isinstance(n,str) for n in apps):
+        raise ValueError('已安装 APP 清单无效')
+    if m['mode']=='persistent':
+        pins=load('apps-lock.json')
+        if not isinstance(pins,dict) or not set(apps)<=pins.keys() or not all(isinstance(r,str) and r for r in pins.values()):
+            raise ValueError('APP 版本记录不完整')
+
+
+
+def positive(value):
+    number=int(value)
+    if number<1: raise argparse.ArgumentTypeError('须为正整数')
+    return number
+
+
+def backup_parser(sub):
+    parser=sub.add_parser('backup',help='创建或管理站点备份')
+    actions=parser.add_subparsers(dest='task')
+    listing=actions.add_parser('list')
+    listing.add_argument('--verify',action='store_true')
+    listing.add_argument('--from-dir')
+    show=actions.add_parser('show',help='校验并显示备份详情')
+    show.add_argument('id')
+    show.add_argument('--from-dir')
+    actions.add_parser('init-target').add_argument('path')
+    copy=actions.add_parser('copy')
+    copy.add_argument('id')
+    copy.add_argument('--offsite',required=True)
+    for action in ('run','schedule','prune'):
+        cmd=actions.add_parser(action)
+        cmd.add_argument('--offsite')
+        cmd.add_argument('--keep',type=positive,required=action=='prune',help='至少保留最新 N 个普通备份')
+        cmd.add_argument('--days',type=positive,help='同时保留最近 N 天')
+        if action=='prune': cmd.add_argument('--apply',action='store_true')
+        if action=='schedule': cmd.add_argument('--at',required=True,help='本地时间 HH:MM')
+        if action=='run': cmd.add_argument('--scheduled-target',help=argparse.SUPPRESS)
+    actions.add_parser('unschedule')
+    actions.add_parser('status')
+
+
+def schedule_backup(manager,a):
+    name='fdm-backup-'+hashlib.sha256(str(manager.root).encode()).hexdigest()[:16]
+    directory=P(os.environ.get('XDG_CONFIG_HOME') or P.home()/'.config')/'systemd/user'
+    service=directory/(name+'.service')
+    timer=directory/(name+'.timer')
+    def control(*args):
+        return run('systemctl','--user',*args)
+    if a.task=='status':
+        if not timer.exists(): print('未配置定时备份'); return
+        print(timer.read_text(),re.sub(r'"--scheduled-target" "[^"]+"','"--scheduled-target" "***"',service.read_text()))
+        control('list-timers','--all',timer.name,'--no-pager')
+        control('show',service.name,'-p','Result','-p','ExecMainStatus','-p','ExecMainExitTimestamp')
+        return
+    for unit in (timer,service):
+        if unit.is_symlink() or (unit.exists() and not unit.read_text().startswith('# Managed by FDM\n')):
+            raise ValueError('发现非 FDM 单元，停止操作')
+    if a.task=='unschedule':
+        if timer.exists(): control('disable','--now',timer.name)
+        timer.unlink(missing_ok=True)
+        service.unlink(missing_ok=True)
+        control('daemon-reload')
+        return
+    if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',a.at): raise ValueError('时间应为 HH:MM')
+    cli=P.home()/'.local/bin/fdm'
+    if not cli.is_file() or digest(cli)!=digest(P(__file__)):
+        raise ValueError('请先用 sh install.sh 安装同版 CLI')
+    args=[cli,'--root',manager.root,'--lock-timeout','300','--command-timeout',str(COMMAND_TIMEOUT),'backup','run']
+    token='local'
+    if a.offsite:
+        path,token=target_directory(manager,a.offsite)
+        args.extend(['--offsite',path])
+    args.extend(['--scheduled-target',token])
+    if a.keep: args.extend(['--keep',a.keep])
+    if a.days: args.extend(['--days',a.days])
+    def quote(value):
+        value=str(value)
+        if any(ord(c)<32 for c in value): raise ValueError('路径包含控制字符')
+        return '"'+value.replace('\\','\\\\').replace('"','\\"').replace('%','%%').replace('$','$$')+'"'
+    header='# Managed by FDM\n'
+    command=' '.join(map(quote,args))
+    service_text=header+'[Service]\nType=oneshot\nUMask=0077\nExecStart='+command+'\n'
+    timer_text=header+f'[Timer]\nOnCalendar=*-*-* {a.at}:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n'
+    directory.mkdir(parents=True,exist_ok=True)
+    old={p:p.read_text() if p.exists() else None for p in (service,timer)}
+    try:
+        write(service,service_text)
+        write(timer,timer_text)
+        control('daemon-reload')
+        control('enable','--now',timer.name)
+        if old[timer]: control('restart',timer.name)
+    except Exception:
+        for p,data in old.items():
+            if data is None: p.unlink(missing_ok=True)
+            else: write(p,data)
+        control('daemon-reload')
+        raise
+    print('每日备份已配置:',a.at,timer.name)
+
+
+def manage_backup(manager,a):
+    task=a.task or 'run'
+    base=backup_root(manager)
+    if task in ('show','list'):
+        if a.from_dir: base=target_directory(manager,a.from_dir)[0]
+        if task=='show':
+            folder=resolve_backup(base,a.id)
+            m,batch,roles=verify_backup(folder)
+            if m['site']!=manager.c['site']: raise ValueError('备份站点不符')
+            print('已校验:',folder.name,batch,m['site'],m['image'],m.get('kind','legacy'))
+            if m.get('schema_version')==3:
+                print('APP:',', '.join(json.loads((folder/'installed-apps.json').read_text())))
+            for name in sorted(m['files']):
+                print(name,(folder/name).stat().st_size,'bytes',m['files'][name])
+            return
+        return list_backups(base,manager.c['site'],a.verify)
+    if task=='init-target':
+        print('已初始化目标:',target_directory(manager,a.path,initialize=True)[0])
+        return
+    if task=='copy':
+        copy_backup(manager,resolve_backup(base,a.id),a.offsite)
+        return
+    if getattr(a,'days',None) and not a.keep: raise ValueError('--days 须配合 --keep')
+    if task in ('schedule','unschedule','status'): return schedule_backup(manager,a)
+    if task=='prune':
+        prune_backups(manager,a.keep,a.days or 0,a.apply,a.offsite)
+        return
+    scheduled=getattr(a,'scheduled_target',None)
+    folder=manager.backup('scheduled' if scheduled else 'manual')
+    if getattr(a,'offsite',None):
+        try:
+            copy_backup(manager,folder,a.offsite,scheduled)
+        except (OSError,ValueError) as exc:
+            print('异地复制未完成，本地备份保留，未执行清理。可重试 fdm backup copy '+folder.name+' --offsite 目标目录',file=sys.stderr)
+            raise
+    if getattr(a,'keep',None):
+        prune_backups(manager,a.keep,a.days or 0,True,a.offsite)
+
+
 def verify_backup(folder):
     folder=P(folder).resolve()
-    m=json.loads((folder/'manifest.json').read_text())
-    if m.get('schema_version',1) not in (1,2): raise ValueError('未知备份清单版本')
+    m=read_manifest(folder)
     files=m['files']
     for name,h in files.items():
         path=folder/name
         if P(name).name!=name or path.is_symlink() or not path.is_file() or digest(path)!=h: raise ValueError('备份校验失败: '+name)
     batch,roles=select_backup(files,m['site'])
-    if m.get('schema_version')==2 and (m.get('backup_id')!=batch or m.get('artifacts')!={role:{'file':name,'sha256':files[name]} for role,name in roles.items()}): raise ValueError('备份批次清单不匹配')
+    if m.get('schema_version')==3: validate_v3(folder,m,roles)
+    if m.get('schema_version') in (2,3) and (m.get('backup_id')!=batch or m.get('artifacts')!={role:{'file':name,'sha256':files[name]} for role,name in roles.items()}): raise ValueError('备份批次清单不匹配')
     if 'site_config.json' not in files: raise ValueError('缺少站点配置清单')
     try:
         with gzip.open(folder/roles['database'],'rb') as f:
@@ -682,7 +977,7 @@ class Manager:
             self.operation_record(record,phase='stop')
             if running: self.dc('stop',*running)
             self.operation_record(record,phase='backup')
-            backup=self.backup()
+            backup=self.backup('checkpoint')
             self.operation_record(record,backup=str(backup),phase='prepared')
             if record['action']=='migrate': self.operation_record(record,phase='migrate',site_changed=True)
             yield
@@ -1044,8 +1339,22 @@ class Manager:
         else:
             for n in apps: self.site('install-app',n)
         self.dc('ps')
-    def backup(self):
-        stamp=time.strftime('%Y%m%d-%H%M%S')+'-'+str(time.time_ns()); dest=self.root/'backups'/stamp; dest.mkdir(parents=True,mode=0o700)
+    def backup(self,kind='manual'):
+        base=backup_root(self)
+        base.mkdir(mode=0o700,exist_ok=True)
+        stamp=time.strftime('%Y%m%d-%H%M%S')+'-'+str(time.time_ns())
+        final=base/stamp
+        with tempfile.TemporaryDirectory(dir=base,prefix='.building-') as tmp:
+            dest=P(tmp)/'data'
+            dest.mkdir(mode=0o700)
+            self.collect_backup(dest,stamp,kind)
+            verify_backup(dest)
+            if final.exists() or final.is_symlink(): raise ValueError('备份编号冲突')
+            dest.rename(final)
+        print('已校验本地备份:',final,flush=True)
+        return final
+
+    def collect_backup(self,dest,stamp,kind):
         base='/home/frappe/frappe-bench/sites/'+self.c['site']; source=base+'/private/backups/'
         def inventory():
             return set(self.dc('exec','-T','backend','sh','-c','if [ -d "$1" ]; then ls -1 "$1"; fi','sh',source,capture=True).splitlines())
@@ -1053,17 +1362,23 @@ class Manager:
         batch,roles=select_backup(after-before,self.c['site'])
         for name in roles.values(): self.dc('cp','backend:'+source+name,dest/name)
         self.dc('cp','backend:'+base+'/site_config.json',dest/'site_config.json')
+        self.dc('cp','backend:/home/frappe/frappe-bench/sites/common_site_config.json',dest/'common_site_config.json')
+        write(dest/'installed-apps.json',json.dumps(self.installed_apps(),indent=2))
         if self.c['mode']=='persistent': write(dest/'apps-lock.json',json.dumps(self.revisions(),indent=2))
         files={p.name:digest(p) for p in dest.iterdir() if p.is_file()}
-        write(dest/'manifest.json',json.dumps(dict(schema_version=2,site=self.c['site'],image=self.c['image']+':'+self.c['tag'],backup_id=batch,files=files,artifacts={role:{'file':name,'sha256':files[name]} for role,name in roles.items()}),indent=2))
-        try: verify_backup(dest)
-        except Exception:
-            (dest/'manifest.json').unlink(); raise
-        print(dest); return dest
+        manifest=dict(schema_version=3,site=self.c['site'],mode=self.c['mode'],kind=kind,
+                      id=stamp,fdm_version=VERSION,image=self.c['image']+':'+self.c['tag'],
+                      backup_id=batch,files=files,
+                      artifacts={role:{'file':name,'sha256':files[name]} for role,name in roles.items()})
+        write(dest/'manifest.json',json.dumps(manifest,indent=2))
+
     def restore(self,folder,dry_run=False):
         folder=P(folder).resolve(); m,batch,roles=verify_backup(folder)
         if m['site']!=self.c['site'] or m['image']!=self.c['image']+':'+self.c['tag']: raise ValueError('站点或镜像不匹配')
         if self.c['mode']=='persistent' and ('apps-lock.json' not in m['files'] or json.loads((folder/'apps-lock.json').read_text())!=self.revisions()): raise ValueError('APP 版本不匹配')
+        if m.get('schema_version')==3:
+            if m['mode']!=self.c['mode'] or json.loads((folder/'installed-apps.json').read_text())!=self.installed_apps():
+                raise ValueError('部署模式或已安装 APP 清单不匹配')
         db,pub,priv=(folder/roles[role] for role in ('database','public_files','private_files'))
         print('恢复批次: '+batch); print(json.dumps(roles,ensure_ascii=False,indent=2))
         self.app_site()
@@ -1078,6 +1393,7 @@ class Manager:
             print('恢复预检通过，未执行写入。')
             return
         if input('输入站点名确认覆盖: ')!=self.c['site']: raise ValueError('取消')
+        if verify_backup(folder)[0]!=m: raise ValueError('确认期间备份发生变化')
         check_keys()
         record=dict(action='restore',site=self.c['site'],site_changed=False,source=str(folder),batch=batch)
         with self.maintenance(record):
@@ -1087,6 +1403,10 @@ class Manager:
             for p in (db,pub,priv):
                 if digest(p)!=m['files'][p.name]: raise ValueError('预检后备份发生变化')
                 self.dc('cp',p,'backend:'+target+p.name)
+                if m.get('schema_version')==3:
+                    copied=self.exec('sha256sum','--',target+p.name,capture=True).split()
+                    if not copied or copied[0]!=m['files'][p.name]:
+                        raise ValueError('容器内恢复文件校验失败: '+p.name)
             self.operation_record(record,phase='restore',site_changed=True)
             self.site('restore',target+db.name,'--with-public-files',target+pub.name,'--with-private-files',target+priv.name,'--db-root-password',self.c['db_password'])
             self.operation_record(record,phase='migrate')
@@ -1119,9 +1439,10 @@ def main():
     sub.add_parser('doctor').add_argument('--lock-only',action='store_true')
     sub.add_parser('acknowledge',help='确认已人工核查中断的操作').add_argument('id')
     i=sub.add_parser('install'); i.add_argument('--mode',choices=['official','custom','persistent'],default='official')
-    for n in ['start','stop','restart','status','backup','list','available','version']: sub.add_parser(n)
+    for n in ['start','stop','restart','status','list','available','version']: sub.add_parser(n)
     for n in ['app-install','app-uninstall']: sub.add_parser(n).add_argument('apps',nargs='+')
-    r=sub.add_parser('restore'); r.add_argument('folder'); r.add_argument('--dry-run',action='store_true'); sub.add_parser('verify-backup').add_argument('folder'); sub.add_parser('update').add_argument('--tag',default='')
+    backup_parser(sub)
+    r=sub.add_parser('restore'); r.add_argument('folder'); r.add_argument('--from-dir'); r.add_argument('--dry-run',action='store_true'); sub.add_parser('verify-backup').add_argument('folder'); sub.add_parser('update').add_argument('--tag',default='')
     app=sub.add_parser('app'); actions=app.add_subparsers(dest='action',required=True)
     for action in ('install','update','uninstall','remove'):
         q=actions.add_parser(action); q.add_argument('names',nargs='*'); q.add_argument('--ref','--tag','--branch',dest='ref'); q.add_argument('--dirty',choices=['ask','abort','stash','backup'],default='ask'); q.add_argument('--all',action='store_true'); q.add_argument('--latest',action='store_true',help='自动选择兼容正式标签')
@@ -1149,6 +1470,9 @@ def main():
     if getattr(a,'dry_run',False):
         with operation_lock(root,a.lock_timeout,shared=True):
             return dispatch(root,a)
+    if a.cmd=='backup' and (a.task in ('status','list','show') or (a.task=='prune' and not a.apply)):
+        with operation_lock(root,a.lock_timeout,shared=True):
+            return dispatch(root,a)
     readonly=a.cmd in ('status','list','available','version') or (
         a.cmd=='app' and (a.action in ('search','releases','branches') or
                           (a.action=='registry' and a.registry_action=='list')))
@@ -1156,6 +1480,7 @@ def main():
         if a.cmd=='acknowledge':
             return acknowledge(root,a.id)
         name='app '+a.action if a.cmd=='app' else a.cmd
+        if a.cmd=='backup': name+=' '+(a.task or 'run')
         with tracked(root,name,readonly):
             return dispatch(root,a)
 
@@ -1196,8 +1521,13 @@ def dispatch(root,a):
         m.app_site()
         with m.maintenance(): m.site('migrate')
         return
-    if a.cmd=='backup': return m.backup()
-    if a.cmd=='restore': return m.restore(a.folder,a.dry_run)
+    if a.cmd=='backup': return manage_backup(m,a)
+    if a.cmd=='restore':
+        folder=a.folder
+        if a.from_dir or folder=='latest' or re.fullmatch(BACKUP_ID,folder):
+            base=target_directory(m,a.from_dir)[0] if a.from_dir else backup_root(m)
+            folder=resolve_backup(base,folder)
+        return m.restore(folder,a.dry_run)
     if a.cmd=='update':
         if m.c['mode']=='persistent': return m.dynamic('update',[n for n,r in m.revisions().items() if n!='frappe' and not r.startswith('image:')])
         return m.update(a.tag)
