@@ -43,7 +43,8 @@ class Deployment(Sites, CoreManager, AppManager, BackupManager, RecoveryManager)
         c=self.c; vals=dict(CUSTOM_IMAGE=c['image'],CUSTOM_TAG=c['tag'],ERPNEXT_VERSION=c['tag'],PULL_POLICY='missing',DB_PASSWORD=c['db_password'],HTTP_PUBLISH_PORT=c['port'],FRAPPE_SITE_NAME_HEADER=c['site'])
         write(self.env,''.join(f"{k}='{v}'\n" for k,v in vals.items()))
     def dc(self,*args,capture=False,stdin=None):
-        if (self.root/'isolated-clone').exists() and (self.root/'sandbox.json').exists():
+        if (self.root/'isolated-clone').exists() or (self.root/'sandbox.json').exists():
+            if not (self.root/'sandbox.json').is_file(): raise ValueError('隔离配置缺失，禁止回退到生产配置')
             return run('docker','compose','-p',self.c['project'],'-f',self.root/'sandbox.json',*args,capture=capture,cwd=self.repo,stdin=stdin)
         files=['compose.yaml','overrides/compose.mariadb.yaml','overrides/compose.redis.yaml','overrides/compose.noproxy.yaml']
         if self.c.get('mode')=='persistent': files.append(str(self.root/'persistent.json'))

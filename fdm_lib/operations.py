@@ -95,6 +95,7 @@ def plan_for(path):
         value=private(path.parent/spec.pop(key+'_file'))
         if len(value)<12 or any(ch in value for ch in "\0\n\r'\\"): raise ValueError('密码格式错误或长度不足 12')
         spec[key+'_password']=value
+    if spec['db_password']==spec['admin_password']: raise ValueError('管理员密码不得复用数据库密码')
     return spec
 
 
@@ -116,9 +117,11 @@ def deploy(m,a):
     journal=m.root/'deploy-plan.json'
     summary={k:spec[k] for k in fields}
     if m.c:
-        if any(m.c.get(k)!=spec[k] for k in (*fields,'db_password')) or m.c['mode']!='persistent':
+        if any(m.c.get(k)!=spec[k] for k in ('site','project','port','branch','tag','db_password')) or m.c['mode']!='persistent':
             raise ValueError('声明与当前部署不一致，拒绝覆盖')
-        if not journal.exists(): return dict(state='existing',plan=summary)
+        if not journal.exists():
+            if set(m.installed_apps())!={'frappe',*spec['apps']}: raise ValueError('已安装应用与声明不符')
+            return dict(state='existing',plan=summary)
         if json.loads(journal.read_text())!=summary or not a.repair: raise ValueError('核对安装记录后指定 --repair')
     else:
         available(spec['project'],spec['port'])

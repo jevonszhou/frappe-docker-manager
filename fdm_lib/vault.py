@@ -16,7 +16,7 @@ CONFIG=('state.json','persistent.json','routing.json','registry.json','selected-
 
 
 def restic(*args,cwd=None):
-    if not os.getenv('RESTIC_REPOSITORY') or not private(Path(os.environ['RESTIC_PASSWORD_FILE'])):
+    if not os.getenv('RESTIC_PASSWORD_FILE') or not os.getenv('RESTIC_REPOSITORY') or not private(Path(os.environ['RESTIC_PASSWORD_FILE'])):
         raise ValueError('请配置 RESTIC_REPOSITORY 和 RESTIC_PASSWORD_FILE')
     return run('restic',*args,capture=True,cwd=cwd)
 
@@ -46,6 +46,7 @@ def archive(volume,folder,key,image,restore=False):
 
 
 def snapshot(m,apply):
+    if (m.root/'isolated-clone').exists(): raise ValueError('隔离实例不可作为生产冷备源')
     if m.c['mode']!='persistent': raise ValueError('冷备需 persistent 模式')
     cfg,volumes=mounted(m)
     if m.health(SERVICES): raise ValueError('服务异常，禁止自动冷备')
@@ -67,7 +68,9 @@ def snapshot(m,apply):
         record=dict(site=m.primary_site,action='cold_snapshot',site_changed=False)
         m.operation_record(record,status='in_progress',phase='stop')
         try:
-            m.dc('stop','-t','120')
+            m.dc('stop','-t','15','frontend','scheduler','websocket')
+            m.dc('stop','-t','120','queue-long','queue-short','backend')
+            m.dc('stop','-t','120','db','redis-cache','redis-queue')
             stopped=json.loads(m.dc('ps','--all','--format','json','db',capture=True))
             if isinstance(stopped,list): stopped=stopped[0]
             if stopped['State']!='exited' or stopped['ExitCode']!=0: raise ValueError('数据库未正常关闭')
@@ -131,7 +134,7 @@ def restore(m,a):
             override=json.loads((dest/'persistent.json').read_text())
             # Compose resolves inherited network names and port mappings below.
             for service in ('scheduler','queue-short','queue-long'):
-                override['services'][service]['entrypoint']=['sleep','infinity']
+                override['services'][service].update(entrypoint=['sleep','infinity'],command=[])
             for key in meta['volumes']:
                 name=a.project+'_fdm_'+os.urandom(10).hex()
                 run('docker','volume','create','--label','fdm.clone='+a.project,name,capture=True)
@@ -140,6 +143,10 @@ def restore(m,a):
             write(dest/'persistent.json',json.dumps(override))
             target.environment()
             cfg=json.loads(target.dc('config','--format','json',capture=True))
+            # Keep restored site settings intact, including the original encryption
+            # keys. Verify the restored mount instead of running new-install setup.
+            cfg['services']['configurator'].update(entrypoint=['sh','-ec'],
+                command=['test -s sites/common_site_config.json && test -s sites/apps.txt'])
             for network in cfg['networks'].values():
                 if network.get('external'): raise ValueError('克隆环境不能使用外部网络')
                 network['internal']=True

@@ -26,12 +26,14 @@ def flag_state(m,name):
 
 def pause(m,names):
     each(m,names,lambda _:m.patch_site(maintenance_mode=1,pause_scheduler=1))
+    # Close request and scheduler intake before waiting for actual queue workers.
+    m.dc('stop','-t','15','scheduler','frontend','websocket')
     from .sites import DRAIN
     for name in names: m.exec('env/bin/python','-c',DRAIN,name)
-    m.dc('stop','-t','180',*WORKERS)
+    m.dc('stop','-t','180','queue-short','queue-long')
     output=m.dc('ps','--all','--format','json',*WORKERS,capture=True)
     rows=json.loads(output) if output.lstrip().startswith('[') else [json.loads(x) for x in output.splitlines() if x]
-    stopped={row['Service'] for row in rows if row['State']=='exited' and row['ExitCode']!=137}
+    stopped={row['Service'] for row in rows if row['State']=='exited' and (not row['Service'].startswith('queue-') or row['ExitCode']!=137)}
     if stopped!=set(WORKERS): raise ValueError('服务未正常停止，请核对后台任务')
 
 

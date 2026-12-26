@@ -237,6 +237,9 @@ try:
         sqlite_search.get_search_classes = remaining_indexes
         try:
             remove_app(app_name='erpnext', yes=True)
+            # Direct installer calls do not run the Bench command's transaction epilogue.
+            frappe.db.commit()
+            frappe.clear_cache()
         finally:
             sqlite_search.get_search_classes = original
 finally:

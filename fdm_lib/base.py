@@ -17,7 +17,7 @@ def run(*args, capture=False, cwd=None, stdin=None):
 def ask(label, default): return input(f'{label} [{default}]: ').strip() or default
 
 def valid(value, pattern):
-    if not re.fullmatch(pattern,value): raise ValueError('非法配置: '+value)
+    if not isinstance(value,str) or not re.fullmatch(pattern,value): raise ValueError('非法配置参数')
     return value
 
 def secret(label):

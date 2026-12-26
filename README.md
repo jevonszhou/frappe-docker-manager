@@ -279,4 +279,4 @@ API 使用 Authorization Bearer 令牌。GET /api/status 获取当前账号、�
 
 ## 验证
 
-在测试环境安装 packaging，执行 `python3 -m unittest discover -s tests -v` 和 `python3 -m unittest discover -s tests -p compose_smoke.py -v`。仅在独立 Docker 测试主机分别运行 `python3 tests/live.py restore`、`python3 tests/live.py upgrade` 、`python3 tests/live.py sites`、`python3 tests/live.py group` 和 `python3 tests/live.py vault`（需要 restic）。这些测试会拉取镜像、创建并清理测试项目。跨物理服务器、第三方 APP、定时任务和实际业务数据需在目标环境另行验收。
+在测试环境安装 packaging，执行 `python3 -m unittest discover -s tests -v` 和 `python3 -m unittest discover -s tests -p compose_smoke.py -v`。仅在独立 Docker 测试主机分别运行 `python3 tests/live.py restore`、`python3 tests/live.py upgrade` 、`python3 tests/live.py sites`、`python3 tests/live.py deploy`、`python3 tests/live.py group` 和 `python3 tests/live.py vault`（需要 restic）。这些测试会拉取镜像、创建并清理测试项目。跨物理服务器、第三方 APP、定时任务和实际业务数据需在目标环境另行验收。

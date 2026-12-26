@@ -63,6 +63,25 @@ def exercise(m,scenario):
     passwords=[secrets.token_hex(18) for _ in range(2)]
     if os.getenv('GITHUB_ACTIONS'):
         for value in passwords: print('::add-mask::'+value)
+    if scenario=='deploy':
+        cli=[sys.executable,str(Path(__file__).resolve().parents[1]/'fdm.py'),'--root',str(m.root)]
+        cfg=m.root.parent/'spec.json'
+        for name,password in zip(('admin','db'),passwords):
+            (cfg.parent/name).write_text(password)
+        cfg.write_text(json.dumps(dict(site=SITE,project=project,port=18081,apps=['erpnext'],tag=OLD,db_file='db',admin_file='admin')))
+        for expected in ('planned','installed','existing'):
+            result=subprocess.check_output([*cli,'ops','deploy',str(cfg),*(['--apply'] if expected!='planned' else [])],text=True)
+            check(json.loads(result)['state']==expected,'declarative state')
+            check(not any(p in result for p in passwords),'secret disclosed')
+        m=Manager(m.root)
+        ready(m)
+        check('erpnext' in m.installed_apps(),'missing app')
+        m.backup()
+        for action in ['report','matrix']:
+            data=subprocess.check_output([*cli,'ops',action],text=True)
+            check(SITE in json.loads(data)['sites'] if action=='matrix' else SITE in data,'diagnostics')
+        subprocess.run([*cli,'ops','soak','--count','3','--interval','2'],check=True)
+        return
     with patch('fdm_lib.deployment.ask',side_effect=lambda *args:next(answers)), \
             patch('fdm_lib.deployment.secret',side_effect=passwords):
         m.install('persistent')
@@ -137,7 +156,10 @@ def exercise(m,scenario):
         vault(m,args)
         clone=Manager(dest)
         try:
-            clone.dc('up','-d')
+            try: clone.dc('up','-d')
+            except subprocess.CalledProcessError:
+                clone.dc('logs','--tail','30','configurator')
+                raise
             for _ in range(45):
                 if not clone.health(('backend','db','redis-cache','redis-queue')): break
                 time.sleep(2)
@@ -228,5 +250,5 @@ def main(scenario):
 
 
 if __name__=='__main__':
-    if sys.argv[1:] not in (['upgrade'],['restore'],['sites'],['group'],['vault']): sys.exit('select upgrade, restore or sites')
+    if sys.argv[1:] not in (['upgrade'],['restore'],['sites'],['group'],['vault'],['deploy']): sys.exit('select upgrade, restore, sites, group, vault or deploy')
     main(sys.argv[1])

@@ -112,7 +112,8 @@ class Platform(unittest.TestCase):
         cfg=self.root/'deploy.json'
         key=self.root/'pass'
         write(key,'secret-value-0123')
-        write(cfg,json.dumps(dict(site='a.test',port=8000,project='test',apps=[],tag='v16.64.0',db_file='pass',admin_file='pass')))
+        write(self.root/'admin','other-secret-4567')
+        write(cfg,json.dumps(dict(site='a.test',port=8000,project='test',apps=[],tag='v16.64.0',db_file='pass',admin_file='admin')))
         self.assertEqual(operations.plan_for(cfg)['site'],'a.test')
         key.chmod(0o644)
         with self.assertRaises(ValueError): operations.plan_for(cfg)

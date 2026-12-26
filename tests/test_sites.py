@@ -120,6 +120,8 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(cmd[-1],'b.local')
         self.assertIn("filelock('uninstall_app')",cmd[2])
         self.assertNotIn('force=True',cmd[2])
+        self.assertIn('frappe.db.commit()',cmd[2])
+        self.assertIn('frappe.clear_cache()',cmd[2])
         self.m.installed_apps.return_value.append('erpnext')
         with self.assertRaises(ValueError): self.m.uninstall_site_app('erpnext')
 

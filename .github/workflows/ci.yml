@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [restore, upgrade, sites, group, vault]
+        scenario: [restore, upgrade, sites, group, vault, deploy]
     steps:
       - uses: actions/checkout@v6
         with:
