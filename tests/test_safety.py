@@ -121,7 +121,7 @@ class SafetyTests(unittest.TestCase):
         m.revisions=Mock(side_effect=lambda:dict(crm=git('rev-parse','HEAD')))
         m.bench=Mock(return_value='[APPS]...')
         m.dependency_plan=Mock(return_value=(['crm'],{},dict(crm=new)))
-        with patch('fdm.resolve_ref',return_value='refs/heads/next'),self.assertRaisesRegex(RuntimeError,'simulated'):
+        with patch('fdm_lib.apps.resolve_ref',return_value='refs/heads/next'),self.assertRaisesRegex(RuntimeError,'simulated'):
             m.dynamic('update',['crm'],'next','stash')
         self.assertEqual(git('branch','--show-current'),'original')
         self.assertEqual(git('rev-parse','HEAD'),old)
@@ -137,7 +137,7 @@ class SafetyTests(unittest.TestCase):
         m.c.update(mode='official',image='frappe/erpnext',tag='v16.1.0')
         m.app_site=Mock()
         m.save=Mock()
-        with patch('fdm.run'):
+        with patch('fdm_lib.deployment.run'):
             m.update('v16.2.0')
         m.dc.assert_any_call('up','-d','--no-deps','frontend','scheduler')
         self.assertFalse(any(c.args==('up','-d') for c in m.dc.call_args_list))

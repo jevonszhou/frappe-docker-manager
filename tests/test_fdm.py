@@ -22,7 +22,7 @@ class ReleaseTests(unittest.TestCase):
     def test_tag(self):
         from fdm import resolve_ref
         from unittest.mock import patch
-        with patch('fdm.run',return_value='abc\trefs/tags/v16.10.0\n'):
+        with patch('fdm_lib.apps.run',return_value='abc\trefs/tags/v16.10.0\n'):
             self.assertEqual(resolve_ref('url','v16.10.0'),'refs/tags/v16.10.0')
 
     def test_explicit_ref(self):
@@ -100,7 +100,7 @@ class DependencyMetadataTests(unittest.TestCase):
         from fdm import Manager
         from unittest.mock import patch
         m=Manager(pathlib.Path('/tmp/nonexistent-fdm-test'))
-        with patch.object(m,'bench',return_value='frappe 16.68.0\nlms 2.0.0'), patch.object(m,'local_metadata',side_effect=lambda n: {'payments':''} if n=='lms' else {}), patch('fdm.stable_tags',return_value=['chosen']), patch('fdm.resolve_ref',return_value='refs/heads/chosen'), patch('fdm.remote_metadata',return_value=('abc',{'frappe':''},'1.0')):
+        with patch.object(m,'bench',return_value='frappe 16.68.0\nlms 2.0.0'), patch.object(m,'local_metadata',side_effect=lambda n: {'payments':''} if n=='lms' else {}), patch('fdm_lib.apps.stable_tags',return_value=['chosen']), patch('fdm_lib.apps.resolve_ref',return_value='refs/heads/chosen'), patch('fdm_lib.apps.remote_metadata',return_value=('abc',{'frappe':''},'1.0')):
             order,selected,pins=m.dependency_plan(['lms'],['lms','frappe'],{'frappe'}, {},None,'install',{})
             self.assertEqual(order,['frappe','payments','lms']); self.assertEqual(selected,{'payments':'chosen'}); self.assertEqual(pins,{'payments':'abc'})
     def test_cycle(self):
@@ -114,7 +114,7 @@ class AutomaticReleaseTests(unittest.TestCase):
     def test_numeric_stable_order(self):
         from unittest.mock import patch
         from fdm import stable_tags
-        with patch('fdm.run',return_value='a refs/tags/v2.9.0\nb refs/tags/v2.10.0\nc refs/tags/v3.0.0-rc.1\nd refs/tags/v1.0.0\n'):
+        with patch('fdm_lib.apps.run',return_value='a refs/tags/v2.9.0\nb refs/tags/v2.10.0\nc refs/tags/v3.0.0-rc.1\nd refs/tags/v1.0.0\n'):
             self.assertEqual(stable_tags('url'),['v2.10.0','v2.9.0','v1.0.0'])
     def test_backtrack_framework_and_dependency(self):
         from unittest.mock import patch
@@ -128,14 +128,14 @@ class AutomaticReleaseTests(unittest.TestCase):
             return tag,{'frappe':'>=16,<17'},tag[1:]
         def execute(*args,**kwargs):
             if args[-2] not in SpecifierSet(args[-1]): raise subprocess.CalledProcessError(1,args)
-        with patch.object(m,'bench',return_value='frappe 16.68.0'),patch.object(m,'local_metadata',return_value={}),patch.object(m,'exec',side_effect=execute),patch('fdm.stable_tags',side_effect=lambda url:['v3.0.0','v2.0.0'] if url.endswith('/lms') else ['v2.0.0','v1.0.0']),patch('fdm.resolve_ref',side_effect=lambda u,t:'refs/tags/'+t),patch('fdm.remote_metadata',side_effect=meta):
+        with patch.object(m,'bench',return_value='frappe 16.68.0'),patch.object(m,'local_metadata',return_value={}),patch.object(m,'exec',side_effect=execute),patch('fdm_lib.apps.stable_tags',side_effect=lambda url:['v3.0.0','v2.0.0'] if url.endswith('/lms') else ['v2.0.0','v1.0.0']),patch('fdm_lib.apps.resolve_ref',side_effect=lambda u,t:'refs/tags/'+t),patch('fdm_lib.apps.remote_metadata',side_effect=meta):
             order,selected,pins=m.dependency_plan(['lms'],['frappe'],{'frappe'},{},None,'install',{})
             self.assertEqual(order,['frappe','payments','lms']); self.assertEqual(selected,{'lms':'v2.0.0','payments':'v1.0.0'})
     def test_no_stable_tags(self):
         from unittest.mock import patch
         from fdm import Manager
         m=Manager(pathlib.Path('/tmp/fdm-test'))
-        with patch.object(m,'bench',return_value=''),patch('fdm.stable_tags',return_value=[]):
+        with patch.object(m,'bench',return_value=''),patch('fdm_lib.apps.stable_tags',return_value=[]):
             with self.assertRaisesRegex(ValueError,'无可确认兼容'): m.dependency_plan(['lms'],[],set(),{},None,'install',{})
 
 class SiteSelectionTests(unittest.TestCase):
@@ -177,7 +177,7 @@ class RegistryTests(unittest.TestCase):
         deps=declared_dependencies('[tool.bench.frappe-dependencies]\nfrappe=">=16.0.0,<17.0.0"','required_apps=["erpnext"]')
         self.assertIn('16.68.0',SpecifierSet(deps['frappe']))
         self.assertEqual(CAT['education'][0],'https://github.com/frappe/education')
-        with patch.object(m,'bench',return_value='frappe 16.68.0\nerpnext 16.64.0'),patch.object(m,'local_metadata',return_value={}),patch.object(m,'exec'),patch('fdm.stable_tags',return_value=['v16.1.0']),patch('fdm.resolve_ref',return_value='refs/tags/v16.1.0'),patch('fdm.remote_metadata',return_value=('abc',deps,'16.1.0')):
+        with patch.object(m,'bench',return_value='frappe 16.68.0\nerpnext 16.64.0'),patch.object(m,'local_metadata',return_value={}),patch.object(m,'exec'),patch('fdm_lib.apps.stable_tags',return_value=['v16.1.0']),patch('fdm_lib.apps.resolve_ref',return_value='refs/tags/v16.1.0'),patch('fdm_lib.apps.remote_metadata',return_value=('abc',deps,'16.1.0')):
             order,selected,_=m.dependency_plan(['education'],['frappe','erpnext'],{'frappe','erpnext'},{},None,'install',{})
             self.assertEqual(order,['frappe','erpnext','education']); self.assertEqual(selected,{'education':'v16.1.0'})
     def test_registry_roundtrip(self):
@@ -186,7 +186,7 @@ class RegistryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=pathlib.Path(d)
             try:
-                with patch('fdm.run'):
+                with patch('fdm_lib.apps.run'):
                     registry_command(root,'add','my_app','https://github.com/example/my_app')
                 load_registry(root); self.assertIn('my_app',CAT)
                 registry_command(root,'remove','my_app'); load_registry(root); self.assertNotIn('my_app',CAT)
@@ -209,7 +209,7 @@ class OnlineSourceTests(unittest.TestCase):
     def test_url_and_ref(self):
         from fdm import normalize_install_sources
         from unittest.mock import patch
-        with patch('fdm.register_source') as reg:
+        with patch('fdm_lib.apps.register_source') as reg:
             self.assertEqual(normalize_install_sources(pathlib.Path('/tmp'),['https://github.com/example/my-app.git@v1.2.3']),['my_app@v1.2.3'])
             reg.assert_called_once_with(pathlib.Path('/tmp'),'my_app','https://github.com/example/my-app')
     def test_conflict(self):
@@ -218,13 +218,13 @@ class OnlineSourceTests(unittest.TestCase):
     def test_discovery_requires_confirmation(self):
         from fdm import discover_repo
         from unittest.mock import patch
-        with patch('fdm.online_search',return_value=['https://github.com/other/demo']),patch('fdm.sys.stdin.isatty',return_value=False),patch('fdm.register_source') as reg:
+        with patch('fdm_lib.apps.online_search',return_value=['https://github.com/other/demo']),patch('fdm.sys.stdin.isatty',return_value=False),patch('fdm_lib.apps.register_source') as reg:
             with self.assertRaises(ValueError): discover_repo(pathlib.Path('/tmp'),'demo')
             reg.assert_not_called()
     def test_discovery_selected(self):
         from fdm import discover_repo
         from unittest.mock import patch
-        with patch('fdm.online_search',return_value=['https://github.com/other/demo']),patch('fdm.sys.stdin.isatty',return_value=True),patch('builtins.input',return_value='1'),patch('fdm.register_source') as reg:
+        with patch('fdm_lib.apps.online_search',return_value=['https://github.com/other/demo']),patch('fdm.sys.stdin.isatty',return_value=True),patch('builtins.input',return_value='1'),patch('fdm_lib.apps.register_source') as reg:
             discover_repo(pathlib.Path('/tmp'),'demo'); reg.assert_called_once_with(pathlib.Path('/tmp'),'demo','https://github.com/other/demo')
 
 class ToolUpdateTests(unittest.TestCase):

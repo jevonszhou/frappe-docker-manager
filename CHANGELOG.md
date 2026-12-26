@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0-alpha（2026-12-26）
+
+- 将单文件实现拆分为 fdm_lib 模块，保留 fdm.py CLI 和自更新版本入口。安装器生成独立 Python 可执行 ZIP，沿用原有 CLI 路径。
+- 新增 state.json V2，支持旧字段映射、只读预检、迁移前备份和自动迁移。拒绝冲突配置及未知版本。
+- 新增 core status、core upgrade --tag 和 --dry-run。检查 Bench、Frappe、ERPNext、第三方 APP 约束及 Docker 挂载，按目标镜像摘要创建新 Bench、构建资源并复制站点。
+- 新增配置快照、切换后版本验证、迁移前自动恢复及 core rollback。迁移后必须明确确认覆盖并恢复配套备份。
+- 新增配置、依赖、核心故障及 Docker 命名卷切换回归测试。真实业务站点升级及数据库恢复仍需隔离演练。
+
+
 ## v0.2.18-alpha（2026-12-26）
 
 - 新增持久化 APP 更新前快照，关联 V3 保护备份、Git 持久引用、分支、stash、原服务和维护状态。

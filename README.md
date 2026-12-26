@@ -1,6 +1,92 @@
-# Frappe Docker Manager v0.2.18-alpha
+# Frappe Docker Manager v0.3.0-alpha
 
 中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+
+## v0.3.0-alpha 持久化 Bench 核心升级
+
+仅在隔离测试环境演练。支持由 FDM 管理、基于 frappe/erpnext 官方镜像、使用标准 bench-data 和 sites 命名卷的单站点 persistent 部署。升级单位是指定镜像内配套的 Bench CLI、Frappe Framework 和 ERPNext。ERPNext 镜像标签与 Frappe 版本可能不同。未安装 ERPNext 的站点不会因为切换镜像而自动安装该 APP。
+
+### 升级工具和配置
+
+解压完整源码后执行以下命令。原有部署不要重新运行 fdm install。
+
+```sh
+sh install.sh
+export PATH="$HOME/.local/bin:$PATH"
+fdm --version
+fdm config migrate --dry-run
+fdm doctor
+fdm core status
+```
+
+- 安装器将 fdm.py 和 fdm_lib 一起打包成可执行 Python ZIP，保留 ~/.local/bin/fdm 路径及原 CLI 备份。更新源码时必须包含模块目录，不要仅复制 fdm.py。安装 CLI 不重启服务，不迁移数据库。
+- 旧版无 schema_version 或版本 1 的 state.json 首先在内存中转换。只读检查不会改写配置。首次部署写操作会在锁内将原配置备份至 config-backups，随后原子写入 schema_version 2。也可以单独执行 `fdm config migrate`。重复迁移不产生新的备份。
+- 兼容字段包括 site_name、project_name、http_port、image_tag、db_root_password、frappe_branch 和明确的 persistent 布尔值。保留未知扩展字段。字段冲突、未知版本、站点或模式不明确时拒绝写入。旧式 apps/env 分卷和自定义卷布局不能通过配置迁移自动转换。
+- config-backups 和 core-snapshots 可能含有数据库密码，须限制访问。不要上传部署目录或在公开问题中粘贴完整配置。
+
+### 升级前检查
+
+先验证最新备份并独立保存异地副本。确认 Docker 所在文件系统有足够空间存放旧卷、完整站点副本、目标 Bench、构建资源和新保护备份。应停止外部写入并清空待执行队列，避免有任务跨版本运行。下例需将 TAG 设置为已确认存在且高于当前版本的同主版本标签。
+
+```sh
+fdm backup
+fdm backup show latest
+fdm restore latest --dry-run
+fdm core status
+read -r -p '目标 ERPNext 标签（vX.Y.Z） ' TAG
+docker pull "frappe/erpnext:$TAG"
+fdm core upgrade --tag "$TAG" --dry-run
+```
+
+预检使用本地镜像并启动一次性隔离容器读取版本和声明，不切换部署卷、不执行站点迁移。检查单站点、运行中的 backend、DB 和 Redis、命名卷与 Compose 配置、APP 清单、工作区、核心版本、依赖约束、循环依赖及 Bench 的按 APP 安装能力。预检不会实际构建第三方依赖。当前拒绝跨主版本、降级、版本无法解析、目标摘要缺失和非标准卷布局。
+
+### 执行与验收
+
+仅在确认停机窗口、备份和预检结果后执行。实际命令重新拉取标签并固定本次镜像摘要。若摘要变化，应取消确认并重新核查。
+
+```sh
+fdm --command-timeout 7200 core upgrade --tag "$TAG"
+fdm core status
+fdm doctor
+fdm version
+fdm list
+fdm history --operations --limit 5
+```
+
+1. 输入提示中的 UPGRADE、站点名和标签。先在新卷初始化目标镜像的 Bench，复制第三方 Git APP，按依赖顺序重装依赖，核查提交、Python 依赖及实际版本，重建静态资源。此时不挂载原站点，不访问原数据库执行迁移。
+2. 进入维护模式，停止原运行的相关服务，生成 V3 保护备份，保存 state.json、frappe.env 和 persistent.json 及哈希。以只读方式挂载旧站点卷，复制站点、配置、附件和备份，使用新构建的 assets。
+3. 切换到固定摘要的镜像与新卷，重建 backend。核对镜像、卷、Bench CLI、APP 版本及依赖后才执行 migrate。成功后清缓存并按原运行清单重建服务，恢复原维护标记。
+4. 请验证登录、ERPNext 单据、CRM、HRMS、翻译、附件及队列。配置和站点卷均须纳入运维备份。旧镜像、旧卷和构建卷不会自动清理。新卷带有 fdm.operation 标签。确认无需回退前不要 prune。
+
+普通 APP 更新请用 `fdm app update`。持久化部署不再静默忽略 `fdm update --tag TAG` 的标签，请使用 core upgrade。非持久化模式沿用原有更新流程。
+
+### 核心失败恢复
+
+```sh
+fdm doctor
+fdm recover --dry-run
+fdm history --operations
+fdm history --show ID
+fdm core rollback ID --dry-run
+```
+
+ID 是最近一次核心升级的维护操作编号，不能使用备份编号。准备新卷失败时现有站点不切换。进入维护后、数据库迁移前的常规异常会尝试恢复旧配置、镜像和卷，核验成功后再恢复服务。状态为 recovered 时无需重复回滚。超时或中断先核实容器任务是否已退出，再按中断流程处理。
+
+已切换但尚未写入站点的记录，在预检允许时可执行 `fdm core rollback ID`。只要迁移已经开始，禁止仅切回旧代码。实际覆盖需要执行 `fdm core rollback ID --restore-backup` 并输入 RESTORE、站点名和编号。会先为当前状态生成保护备份，然后切回旧配置和卷，核验配套备份及密钥，再恢复数据库与附件。**升级后新增的业务数据和文件可能丢失。** 不会强制绕过 Bench 的版本保护。
+
+只支持最近一次核心维护操作。旧镜像或卷缺失、工作区变化、版本不一致、旧配置或备份损坏、backend 无法运行或无法完成保护备份时，应保持隔离并人工核查。即使已有旧卷，也必须保留独立数据库备份。自动化测试中的 Docker 卷切换使用模拟 Bench，正式业务站点需另行完成全流程演练。
+
+### 源码结构
+
+| 模块 | 职责 |
+| --- | --- |
+| fdm.py | 命令行、版本、自更新、诊断与兼容入口 |
+| fdm_lib/base.py、runtime.py | 命令执行、锁、超时、审计和操作保护 |
+| fdm_lib/config.py、deployment.py | 配置迁移、Docker Compose 与部署生命周期 |
+| fdm_lib/apps.py | APP 仓库、依赖选择、安装和更新 |
+| fdm_lib/backups.py | 备份、恢复、定时和保留策略 |
+| fdm_lib/recovery.py | 维护状态、快照和 APP 回滚 |
+| fdm_lib/core.py | 持久化核心升级、镜像检查及卷切换 |
 
 ## v0.2.18-alpha 持久化 APP 更新与回滚
 
@@ -233,7 +319,7 @@ fdm restore "$B" --dry-run
 
 ### 服务与失败处理
 
-- APP 操作、镜像更新、迁移和恢复前检查单站点及站点名。发现多个站点时停止。持久化模式仍不升级镜像内的 Framework。
+- APP 操作、镜像更新、迁移和恢复前检查单站点及站点名。发现多个站点时停止。持久化核心升级使用 v0.3.0-alpha 新增的 core upgrade。
 - 记录站点维护标记和运行中的 frontend、scheduler、queue-short、queue-long、websocket。成功时重启 backend，仅恢复上述原运行服务，检查运行状态并还原维护标记。不会启动上次故障中已停掉的服务。镜像更新时原已停止的服务需要后续重新创建才能切换镜像。
 - 备份或恢复文件复制失败时尝试恢复原状态。已调用数据库恢复或迁移后失败，尝试维持维护模式并停止相关服务。检查安全备份路径、失败阶段和服务状态。不要直接关闭维护模式或重复迁移。
 - 持久化 APP 更新在 Git 阶段失败且尚未进入依赖或站点变更时，会核对工作区、原分支和提交。条件允许时切回原版本，重新应用本次 stash 并保留 stash 副本。恢复服务前校验版本、站点 APP 清单和 Python 依赖。更新成功时不会自动应用 stash。
@@ -362,7 +448,7 @@ fdm stop
 fdm restart
 ```
 
-独立部署须选择不同 Compose 项目名和端口。官方镜像模式仅安装镜像内 APP；自定义镜像构建仍手动选择版本，未接入自动依赖规划。首次持久化部署在创建站点后调用动态安装规划。动态 APP 更新仍手动选择目标版本；镜像预置无 Git 的 Frappe/ERPNext 跳过 Git 更新。官方镜像更新 `fdm update --tag <实际标签>`；自定义镜像整体重建。持久化卷不会随镜像标签自动升级 Framework。
+独立部署须选择不同 Compose 项目名和端口。官方镜像模式仅安装镜像内 APP；自定义镜像构建仍手动选择版本，未接入自动依赖规划。首次持久化部署在创建站点后调用动态安装规划。动态 APP 更新支持 --latest 或手动选择版本；镜像预置无 Git 的 Frappe/ERPNext 跳过 Git 更新。官方镜像更新 `fdm update --tag <实际标签>`；自定义镜像整体重建。持久化卷不会随镜像标签自动升级 Framework。
 
 ## 安全与恢复
 

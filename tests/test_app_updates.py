@@ -27,8 +27,8 @@ class AppUpdates(unittest.TestCase):
         self.tags = ['v17.0.0','v16.11.0','v16.10.0','v16.9.0']
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch('fdm.stable_tags', return_value=self.tags))
-        self.remote = stack.enter_context(patch('fdm.remote_metadata', side_effect=self.metadata))
+        stack.enter_context(patch('fdm_lib.apps.stable_tags', return_value=self.tags))
+        self.remote = stack.enter_context(patch('fdm_lib.apps.remote_metadata', side_effect=self.metadata))
 
     def execute(self, *args, **kwargs):
         if args[0]=='env/bin/python':
@@ -81,7 +81,7 @@ class AppUpdates(unittest.TestCase):
     def test_preview_cli_no_writes_or_prompts(self):
         import os
         self.addCleanup(os.umask,os.umask(0o077))
-        self.addCleanup(setattr,fdm,'COMMAND_TIMEOUT',fdm.COMMAND_TIMEOUT)
+        self.addCleanup(setattr,fdm.base,'COMMAND_TIMEOUT',fdm.base.COMMAND_TIMEOUT)
         out=io.StringIO()
         with patch.object(sys,'argv',['fdm','--root',str(self.root),'app','update','crm','--dry-run']), \
              patch('fdm.Manager',return_value=self.m), patch('builtins.input',side_effect=AssertionError()), \
@@ -102,7 +102,7 @@ class AppUpdates(unittest.TestCase):
     def test_preview_unknown_dependency_no_discovery(self):
         self.remote.side_effect=None
         self.remote.return_value=('new',{'unknown_app':''},'16.10.0')
-        with patch('fdm.discover_repo',side_effect=AssertionError()):
+        with patch('fdm_lib.apps.discover_repo',side_effect=AssertionError()):
             self.m.dynamic('update',['crm'],'latest',preview=True)
 
     def test_invalid_dependency_formats(self):

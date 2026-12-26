@@ -13,7 +13,17 @@ if [ -f "$target" ]; then
 fi
 tmp=$(mktemp "$target.tmp.XXXXXX")
 trap 'rm -f "$tmp"' EXIT HUP INT TERM
-install -m 755 fdm.py "$tmp"
+python3 - "$tmp" <<'PY'
+import pathlib, sys, zipfile
+with open(sys.argv[1], 'wb') as stream:
+    stream.write(b'#!/usr/bin/env python3\n')
+    with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in [pathlib.Path('fdm.py'), *sorted(pathlib.Path('fdm_lib').glob('*.py'))]:
+            compile(path.read_bytes(), str(path), 'exec')
+            archive.write(path, path.as_posix())
+        archive.writestr('__main__.py', 'import runpy\nrunpy.run_module("fdm", run_name="__main__")\n')
+PY
+chmod 755 "$tmp"
 "$tmp" --version
 mv -f "$tmp" "$target"
 printf '安装成功：%s\n' "$target"

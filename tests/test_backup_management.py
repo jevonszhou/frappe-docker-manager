@@ -184,7 +184,7 @@ class BackupManagement(unittest.TestCase):
 
     def test_schedule_lifecycle(self):
         token=self.init()
-        with patch('fdm.run') as run:
+        with patch('fdm_lib.backups.run') as run:
             self.schedule()
             timer=next(self.home.rglob('*.timer'))
             service=timer.with_suffix('.service')
@@ -199,9 +199,9 @@ class BackupManagement(unittest.TestCase):
 
     def test_schedule_rollback(self):
         self.init()
-        with patch('fdm.run'):
+        with patch('fdm_lib.backups.run'):
             self.schedule()
-        with patch('fdm.run',side_effect=[None,RuntimeError('failed'),None]),self.assertRaises(RuntimeError):
+        with patch('fdm_lib.backups.run',side_effect=[None,RuntimeError('failed'),None]),self.assertRaises(RuntimeError):
             self.schedule(at='06:00')
         self.assertIn('03:10:00',next(self.home.rglob('*.timer')).read_text())
 
@@ -210,7 +210,7 @@ class BackupManagement(unittest.TestCase):
 
     def test_cli_backup_and_restore_by_id(self):
         self.addCleanup(os.umask,os.umask(0o077))
-        self.addCleanup(setattr,fdm,'COMMAND_TIMEOUT',fdm.COMMAND_TIMEOUT)
+        self.addCleanup(setattr,fdm.base,'COMMAND_TIMEOUT',fdm.base.COMMAND_TIMEOUT)
         def invoke(*args):
             with patch.object(sys,'argv',['fdm','--root',str(self.root),*args]), \
                  patch('fdm.operation_lock',return_value=contextlib.nullcontext()),patch('fdm.Manager',return_value=self.m):
@@ -227,7 +227,7 @@ class BackupManagement(unittest.TestCase):
     @unittest.skipUnless(sys.platform=='linux' and shutil.which('systemd-analyze'),'Linux systemd-analyze')
     def test_unit_files_parse(self):
         self.init()
-        with patch('fdm.run'):
+        with patch('fdm_lib.backups.run'):
             self.schedule()
         timer=next(self.home.rglob('*.timer'))
         subprocess.run(['systemd-analyze','verify',str(timer),str(timer.with_suffix('.service'))],

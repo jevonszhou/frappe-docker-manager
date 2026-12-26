@@ -14,3 +14,6 @@ pending.json
 events.jsonl
 .lock
 snapshots/
+core-snapshots/
+config-backups/
+persistent.json

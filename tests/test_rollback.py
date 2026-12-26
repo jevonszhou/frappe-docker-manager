@@ -241,7 +241,7 @@ class RollbackTests(unittest.TestCase):
         self.m.exec.side_effect=execute
         self.m.revisions.side_effect=lambda:dict(crm=git('rev-parse','HEAD'),frappe='image:v16')
         self.m.dependency_plan=Mock(return_value=(['crm'],{},dict(crm=new)))
-        with patch('fdm.resolve_ref',return_value='refs/heads/next'):
+        with patch('fdm_lib.apps.resolve_ref',return_value='refs/heads/next'):
             self.m.dynamic('update',['crm'],'next','stash')
         key=self.last()['id']
         self.assertEqual(git('rev-parse','refs/fdm/'+key+'/before'),old)
@@ -273,7 +273,7 @@ class RollbackTests(unittest.TestCase):
     def test_cli_history_and_preview(self):
         self.prepare()
         self.addCleanup(os.umask,os.umask(0o077))
-        self.addCleanup(setattr,fdm,'COMMAND_TIMEOUT',fdm.COMMAND_TIMEOUT)
+        self.addCleanup(setattr,fdm.base,'COMMAND_TIMEOUT',fdm.base.COMMAND_TIMEOUT)
         for args in (['history','--show',self.key],['app','rollback',self.key,'--dry-run']):
             with patch.object(sys,'argv',['fdm','--root',str(self.root),*args]),patch('fdm.Manager',return_value=self.m), \
                  patch('fdm.operation_lock',return_value=contextlib.nullcontext()),contextlib.redirect_stdout(io.StringIO()):

@@ -44,7 +44,7 @@ class RuntimeTests(unittest.TestCase):
         for value in ('0', '-1', 'inf', '1.1', '86401'):
             with self.assertRaises(argparse.ArgumentTypeError):
                 fdm.command_timeout(value)
-        with patch('fdm.COMMAND_TIMEOUT', 0.2), self.assertRaises(subprocess.TimeoutExpired):
+        with patch('fdm.base.COMMAND_TIMEOUT', 0.2), self.assertRaises(subprocess.TimeoutExpired):
             fdm.run(sys.executable, '-c', 'import time;time.sleep(20)')
 
     def test_interruption_and_confirmation(self):
@@ -116,8 +116,8 @@ class RuntimeTests(unittest.TestCase):
 
     def test_cli_blocks_writes_after_timeout(self):
         argv = ['fdm', '--root', str(self.root)]
-        previous = fdm.COMMAND_TIMEOUT
-        self.addCleanup(setattr, fdm, 'COMMAND_TIMEOUT', previous)
+        previous = fdm.base.COMMAND_TIMEOUT
+        self.addCleanup(setattr, fdm.base, 'COMMAND_TIMEOUT', previous)
         import os
         self.addCleanup(os.umask, os.umask(0o077))
         with patch('fdm.operation_lock', return_value=contextlib.nullcontext()), patch('fdm.dispatch') as dispatch:
@@ -125,7 +125,7 @@ class RuntimeTests(unittest.TestCase):
             with patch.object(sys, 'argv', argv+['--command-timeout','9','app','update','crm']):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     fdm.main()
-                self.assertEqual(fdm.COMMAND_TIMEOUT, 9)
+                self.assertEqual(fdm.base.COMMAND_TIMEOUT, 9)
             dispatch.side_effect = None
             with patch.object(sys, 'argv', argv+['start']), self.assertRaises(RuntimeError):
                 fdm.main()

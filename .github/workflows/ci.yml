@@ -22,6 +22,8 @@ jobs:
         run: |
           export HOME="$(mktemp -d)"
           sh install.sh
+          cd "$HOME"
+          "$HOME/.local/bin/fdm" core upgrade --help
           "$HOME/.local/bin/fdm" doctor --lock-only
           "$HOME/.local/bin/fdm" app registry list
       - name: Compose service lifecycle
