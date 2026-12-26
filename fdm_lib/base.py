@@ -6,8 +6,8 @@ import hashlib
 COMMAND_TIMEOUT = 3600
 SERVICES = ('backend','frontend','scheduler','queue-short','queue-long','websocket','db','redis-cache','redis-queue')
 
-def run(*args, capture=False, cwd=None):
-    return subprocess.run(list(map(str,args)),check=True,cwd=cwd,timeout=COMMAND_TIMEOUT,text=True,stdout=subprocess.PIPE if capture else None).stdout
+def run(*args, capture=False, cwd=None, stdin=None):
+    return subprocess.run(list(map(str,args)),check=True,input=stdin,cwd=cwd,timeout=COMMAND_TIMEOUT,text=True,stdout=subprocess.PIPE if capture else None).stdout
 
 def ask(label, default): return input(f'{label} [{default}]: ').strip() or default
 

@@ -1,6 +1,89 @@
-# Frappe Docker Manager v0.3.0-alpha
+# Frappe Docker Manager v0.3.1-alpha
 
-中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+中文 Frappe Docker 管理 CLI，MIT 许可证。Alpha 测试版，不建议直接用于生产。支持单站点和多站点、内置 MariaDB/Redis、官方镜像、自定义镜像及共享 Bench 持久化模式。
+
+## v0.3.1-alpha 多站点测试指南
+
+已有部署在新版源码目录执行 `sh install.sh`，不要再次执行 `fdm install`。以下示例以 frappe.local 为主站。请先在隔离环境使用测试数据演练。下文旧版本章节的单站点限制以本节为准。
+
+### 创建、选择与删除
+
+```sh
+fdm --version
+fdm site list
+fdm site create b.example.com --dry-run
+fdm site create b.example.com
+fdm site use b.example.com
+fdm list
+fdm --site frappe.local list
+fdm site use frappe.local
+fdm site delete b.example.com --dry-run
+```
+
+建站时输入独立的 Administrator 密码。建议以小写完整域名建站。site use 仅更改当前部署的 CLI 默认站点，保存在 selected-site.json，主站、Bench 默认站点和 HTTP 路由不变。临时参数 --site 放在子命令前。多用户共用同一部署时建议显式指定站点。
+
+删除前先取消该站点定时任务，确认备份可用，再移除 --dry-run 并输入 `DROP b.example.com`。禁止删除主站、当前站点或最后一站。删除前建立完整检查点，随后调用 Bench drop-site。保留 FDM 备份。请勿复用旧站域名和备份目录，避免混淆历史数据。
+
+### 共享 Bench 下的 APP 和升级保护
+
+```sh
+fdm available
+fdm --site b.example.com app install erpnext
+fdm --site b.example.com list
+fdm --site b.example.com migrate
+fdm --site b.example.com app uninstall erpnext
+```
+
+多站点仅安装 Bench 已有源码和资源的 APP。检查本地静态依赖并按序安装，卸载时检查反向依赖。核对提示的站点和 APP 后输入确认短语。卸载可能删除该站业务数据。动态 Hooks 和第三方脚本的跨站副作用需要单独评估。多站点禁止直接变更共享源码、镜像、资源、核心及回滚共享版本，--site 无法绕过。需要独立版本时迁移到独立部署。start、stop、restart 仍作用于整套部署。core status 的布局检查限单站点。
+
+操作前请在入口阻止目标站点新请求并等待后台任务结束。FDM 检查数据库和账户是否重复，按站点暂停调度并开启维护，保存完整检查点后执行 APP 变更、迁移或恢复。成功后恢复原标志，不停止共享 worker。维护模式无法中止在途任务或隔离第三方外部调用。失败后用 `fdm history --operations` 检查阶段及检查点，核对数据库、APP 和维护标志，手工修复后再开放。激活会解除维护、调度暂停和邮件静默，原本就需要停用的站点请手工恢复相应标志。
+
+### 独立备份和同站恢复
+
+```sh
+fdm --site b.example.com backup
+fdm --site b.example.com backup list --verify
+fdm --site b.example.com backup schedule --at 03:10 --keep 7
+fdm --site b.example.com backup status
+fdm --site b.example.com restore latest --dry-run
+fdm --site b.example.com backup unschedule
+```
+
+主站沿用 backups/ 和原定时器，其他站点使用 backups/by-site/站点名/，异地目标同样按站点分目录。新定时器固定 --site，旧定时器继续指向主站。latest 可能是检查点。正式恢复请用已核对的编号替代 latest，去掉 --dry-run，输入目标站点名确认覆盖。多站点要求 V3 完整备份、站点、密钥、APP、镜像和部署模式匹配，持久化模式还要核对版本锁。若附件布局或 APP 清单不符，先在隔离部署人工恢复。
+
+### 克隆与跨服务器迁移
+
+```sh
+fdm --site frappe.local site clone test.example.com --dry-run
+fdm --site frappe.local site clone test.example.com
+fdm --site frappe.local site export ./frappe-transfer.zip
+sha256sum ./frappe-transfer.zip
+scp ./frappe-transfer.zip user@target:/secure/
+# 以下命令在已初始化的目标服务器执行
+sha256sum /secure/frappe-transfer.zip
+fdm site import /secure/frappe-transfer.zip new.example.com --dry-run
+fdm site import /secure/frappe-transfer.zip new.example.com
+fdm --site new.example.com list
+# 核查后才执行
+fdm site activate new.example.com
+```
+
+1. 目标服务器事先准备相同部署模式、镜像标签和已安装 APP 的代码版本。按需预备额外磁盘空间。克隆预检检查源站和目标名称，导入预检还会解包校验。两者均只创建新站，不覆盖已有站点。
+2. 复制前冻结源站写入并排空队列。迁移包包含数据库、公私附件、加密密钥及版本信息，配置副本剔除源数据库凭据和公共配置。包本身未加密，使用受限目录和加密传输，两端独立核对 SHA256。只导入可信来源的包，内部校验不能证明来源。迁移后按制度清理敏感副本。
+3. 新站使用新数据库，保留源业务数据及账号。导入和克隆完成后保留维护、暂停调度、静默邮件。先隔离外部网络和入口，检查登录凭据、密钥解密、附件、邮件、Webhook、支付、域名和定时任务。源站自定义配置、TLS 和代理需另行配置。失败时保留现场，检查是否残留新站，不自动删库。确认新站可用后再切流，并避免两端同时调度。未提供持续同步。
+
+### 通过域名访问
+
+```sh
+fdm site domains show
+fdm site domains enable
+curl -H 'Host: b.example.com' http://127.0.0.1:8000/api/method/ping
+curl -H 'Host: frappe.local' http://127.0.0.1:8000/api/method/ping
+# 回到固定主站
+fdm site domains disable
+```
+
+enable 写入 routing.json，将 frontend 的 FRAPPE_SITE_NAME_HEADER 设为 Nginx $host，按站点名匹配。切换时仅重建 frontend，所有站点入口会短暂中断。命令失败尝试回退。show 显示配置意图。按实际端口设置 DNS 和反向代理，保留 Host 与 WebSocket 升级头，只允许已登记的域名，禁止公网直连后端和绕过代理。别名由代理改写 Host 为实际站点名。自行配置证书，分别登录核对各站点独有数据，ping 只能检查连通性。
 
 ## v0.3.0-alpha 持久化 Bench 核心升级
 
@@ -319,7 +402,7 @@ fdm restore "$B" --dry-run
 
 ### 服务与失败处理
 
-- APP 操作、镜像更新、迁移和恢复前检查单站点及站点名。发现多个站点时停止。持久化核心升级使用 v0.3.0-alpha 新增的 core upgrade。
+- 共享版本变更前检查单站点及站点名。多站点的站点级操作见文首。持久化核心升级使用 v0.3.0-alpha 新增的 core upgrade。
 - 记录站点维护标记和运行中的 frontend、scheduler、queue-short、queue-long、websocket。成功时重启 backend，仅恢复上述原运行服务，检查运行状态并还原维护标记。不会启动上次故障中已停掉的服务。镜像更新时原已停止的服务需要后续重新创建才能切换镜像。
 - 备份或恢复文件复制失败时尝试恢复原状态。已调用数据库恢复或迁移后失败，尝试维持维护模式并停止相关服务。检查安全备份路径、失败阶段和服务状态。不要直接关闭维护模式或重复迁移。
 - 持久化 APP 更新在 Git 阶段失败且尚未进入依赖或站点变更时，会核对工作区、原分支和提交。条件允许时切回原版本，重新应用本次 stash 并保留 stash 副本。恢复服务前校验版本、站点 APP 清单和 Python 依赖。更新成功时不会自动应用 stash。
@@ -409,7 +492,7 @@ fdm app registry remove my_app
 
 ## v0.2.8-alpha：自动识别单站点
 
-安装、卸载及移除 APP 时，扫描 `sites/*/site_config.json`，仅有一个站点且与部署配置一致时自动选择，无需输入站点名。卸载和移除仍需 y/N 确认（可能删除数据）。没有站点、多个站点或配置不一致时，在备份和变更前停止；本版不支持多站点管理。官方及自定义镜像模式的 `app install` / `app uninstall` 与旧式 `app-install` / `app-uninstall` 使用相同站点检查；镜像模式不能指定 APP 版本。数据库恢复仍要求输入站点名确认覆盖。
+安装、卸载及移除 APP 时，扫描 `sites/*/site_config.json`，仅有一个站点且与部署配置一致时自动选择，无需输入站点名。卸载和移除仍需 y/N 确认（可能删除数据）。没有站点、多个站点或配置不一致时，在备份和变更前停止；v0.2.8 不支持多站点管理。官方及自定义镜像模式的 `app install` / `app uninstall` 与旧式 `app-install` / `app-uninstall` 使用相同站点检查；镜像模式不能指定 APP 版本。数据库恢复仍要求输入站点名确认覆盖。
 
 ## v0.2.7-alpha：自动选择正式版本
 
@@ -489,7 +572,7 @@ v0.2.12 的安装恢复规则仍适用，更新恢复范围见上文。旧版失
 
 ## 测试与限制
 
-`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Frappe 站点集成测试、完整环境回滚、多站点、跨服务器恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。开发版本提交至 GitHub main，正式生产版尚未发布。
+`python3 -m unittest discover -s tests -v`（新增测试使用 packaging，测试环境需安装）。尚未完成真实 Frappe 站点集成测试、完整环境回滚、多站点实机演练、跨服务器实机恢复、动态 Hooks、完整 Python/Node 预解析、信号恢复及交互超时。在线搜索限 GitHub 公开同名仓库（最多检查首批 30 条结果），不保证完整；直接 URL 限 HTTPS GitHub。开发版本提交至 GitHub main，正式生产版尚未发布。
 
 ### v0.2.13-alpha：备份恢复安全修复
 

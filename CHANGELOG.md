@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.1-alpha（2026-12-26）
+
+- 新增 site list/create/use/delete/activate 和全局 --site，区分部署主站、CLI 默认站点和临时目标。
+- 支持按站点安装、卸载已有 APP 和数据库迁移。检查依赖、数据库和用户冲突，保护共享版本，记录维护阶段和检查点。
+- 独立本地及异地备份、定时器和恢复，兼容带连字符的站点备份。多站点恢复校验附件目录和 V3 清单。
+- 新增 site clone/export/import，目标必须是新站。迁移包剔除数据库配置，恢复后保留维护、暂停调度和静默邮件。
+- 新增 site domains 以 Host 选择站点，失败尝试恢复 frontend 配置。DNS、TLS 和域名白名单由外部管理。
+- 增加站点隔离、迁移包和 Docker Compose 测试。尚需真实 Frappe v16 站点及跨服务器验证。
+
 ## v0.3.0-alpha（2026-12-26）
 
 - 将单文件实现拆分为 fdm_lib 模块，保留 fdm.py CLI 和自更新版本入口。安装器生成独立 Python 可执行 ZIP，沿用原有 CLI 路径。

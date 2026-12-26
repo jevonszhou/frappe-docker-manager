@@ -24,19 +24,24 @@ from fdm_lib.recovery import (
     RecoveryManager,
 )
 
-class Deployment(CoreManager, AppManager, BackupManager, RecoveryManager):
+from .sites import Sites, site_name
+
+class Deployment(Sites, CoreManager, AppManager, BackupManager, RecoveryManager):
     def __init__(self, root):
         self.root=root; self.repo=root/'upstream'; self.state=root/'state.json'; self.env=root/'frappe.env'
         self.c=normalize(json.loads(self.state.read_text())) if self.state.exists() else {}
+        self.primary_site=site_name(self.c['site']) if self.c else None
     def save(self):
+        if self.primary_site and self.c['site']!=self.primary_site: raise ValueError('不能将临时站点写为主站')
         write(self.state,json.dumps(self.c,indent=2)); self.environment()
     def environment(self):
         c=self.c; vals=dict(CUSTOM_IMAGE=c['image'],CUSTOM_TAG=c['tag'],ERPNEXT_VERSION=c['tag'],PULL_POLICY='missing',DB_PASSWORD=c['db_password'],HTTP_PUBLISH_PORT=c['port'],FRAPPE_SITE_NAME_HEADER=c['site'])
         write(self.env,''.join(f"{k}='{v}'\n" for k,v in vals.items()))
-    def dc(self,*args,capture=False):
+    def dc(self,*args,capture=False,stdin=None):
         files=['compose.yaml','overrides/compose.mariadb.yaml','overrides/compose.redis.yaml','overrides/compose.noproxy.yaml']
         if self.c.get('mode')=='persistent': files.append(str(self.root/'persistent.json'))
-        return run('docker','compose','--env-file',self.env,'-p',self.c['project'],*[v for f in files for v in ('-f',self.repo/f)],*args,capture=capture,cwd=self.repo)
+        if (self.root/'routing.json').exists(): files.append(str(self.root/'routing.json'))
+        return run('docker','compose','--env-file',self.env,'-p',self.c['project'],*[v for f in files for v in ('-f',self.repo/f)],*args,capture=capture,cwd=self.repo,stdin=stdin)
     def bench(self,*args,capture=False): return self.dc('exec','-T','backend','bench',*args,capture=capture)
     def persistent_config(self):
         # Share the entire bench at its original absolute path, including editable installs.
@@ -67,7 +72,7 @@ class Deployment(CoreManager, AppManager, BackupManager, RecoveryManager):
     def install(self,mode):
         if self.c or self.repo.exists(): raise ValueError('已有部署或未完成安装；禁止覆盖')
         run('docker','compose','version'); run('git','--version')
-        site=valid(ask('站点','frappe.local'),r'[a-zA-Z0-9][a-zA-Z0-9.-]*'); project=valid(ask('Compose 项目','frappe'),r'[a-z0-9][a-z0-9_-]*'); port=int(ask('HTTP 端口','8000'))
+        site=site_name(ask('站点','frappe.local')); project=valid(ask('Compose 项目','frappe'),r'[a-z0-9][a-z0-9_-]*'); port=int(ask('HTTP 端口','8000'))
         if not 1<=port<=65535: raise ValueError('端口超出范围')
         dbuser=ask('数据库管理员（内置 MariaDB 仅支持 root）','root')
         if dbuser!='root': raise ValueError('内置数据库仅支持 root')

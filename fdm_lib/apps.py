@@ -318,11 +318,9 @@ class AppManager:
             print(f'{n} 选定版本: {tag}',flush=True)
         return result
     def app_site(self):
-        # Only site directories containing site_config.json count as sites.
-        raw=self.exec('sh','-c','for f in sites/*/site_config.json; do [ -f "$f" ] || continue; d=${f%/site_config.json}; printf "%s\\n" "${d#sites/}"; done',capture=True)
-        sites=sorted(set(raw.splitlines()))
+        sites=self.site_names()
         if not sites: raise ValueError('未发现站点，取消 APP 操作')
-        if len(sites)!=1: raise ValueError('检测到多个站点；当前版本仅支持单站点 APP 管理，取消操作: '+', '.join(sites))
+        if len(sites)!=1: raise ValueError('检测到多个站点；禁止变更共享 Bench，取消操作: '+', '.join(sites))
         if sites[0]!=self.c['site']: raise ValueError('实际站点与部署配置不一致，取消 APP 操作: '+sites[0])
         print('自动选择站点: '+sites[0],flush=True)
         return sites[0]

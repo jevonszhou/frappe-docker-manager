@@ -25,7 +25,8 @@ def backup_batches(names, site):
         for role,suffix in sorted(BACKUP_SUFFIXES.items(),key=lambda item:-len(item[1])):
             if name.endswith(suffix):
                 prefix=name[:-len(suffix)]
-                if re.fullmatch(r'\d{8}_\d{6}-'+re.escape(site.replace('.','_').replace('-','_')),prefix):
+                slug=site.replace('.','_')
+                if re.fullmatch(r'\d{8}_\d{6}-.+',prefix) and prefix[16:] in (slug,slug.replace('-','_')):
                     batches.setdefault(prefix,{})[role]=name
                 break
     return batches
@@ -43,10 +44,23 @@ BACKUP_ID=r'[0-9]{8}-[0-9]{6}-[0-9]{19}'
 TARGET_MARKER='.fdm-target'
 
 
+def secondary(manager):
+    return bool(manager.primary_site and manager.primary_site!=manager.c['site'])
+
+
+def scoped_directory(manager,path):
+    if secondary(manager):
+        from .sites import site_name
+        for part in ('by-site',site_name(manager.c['site'])):
+            path=path/part
+            if path.is_symlink(): raise ValueError('备份路径不可为符号链接')
+    return path
+
+
 def backup_root(manager):
     path=manager.root/'backups'
     if path.is_symlink(): raise ValueError('备份根目录不可为符号链接')
-    return path
+    return scoped_directory(manager,path)
 
 
 def backup_folders(base):
@@ -98,13 +112,14 @@ def target_directory(manager, path, initialize=False, expected=None):
     token=marker.read_text().strip()
     if not re.fullmatch('[a-f0-9]{32}',token) or (expected and token!=expected):
         raise ValueError('异地目标标记不匹配')
-    return path,token
+    return scoped_directory(manager,path),token
 
 
 def copy_backup(manager, folder, path, expected=None):
     target,token=target_directory(manager,path,expected=expected)
     m,_,_=verify_backup(folder)
     if m['site']!=manager.c['site']: raise ValueError('备份站点不符')
+    target.mkdir(parents=True,exist_ok=True,mode=0o700)
     dest=target/folder.name
     if dest.exists() or dest.is_symlink():
         if dest.is_symlink() or verify_backup(dest)[0]!=m:
@@ -236,7 +251,7 @@ def backup_parser(sub):
 
 
 def schedule_backup(manager,a):
-    name='fdm-backup-'+hashlib.sha256(str(manager.root).encode()).hexdigest()[:16]
+    name='fdm-backup-'+hashlib.sha256((str(manager.root)+(':'+manager.c['site'] if secondary(manager) else '')).encode()).hexdigest()[:16]
     directory=P(os.environ.get('XDG_CONFIG_HOME') or P.home()/'.config')/'systemd/user'
     service=directory/(name+'.service')
     timer=directory/(name+'.timer')
@@ -261,7 +276,7 @@ def schedule_backup(manager,a):
     cli=P.home()/'.local/bin/fdm'
     if not cli.is_file() or digest(cli)!=digest(P(getattr(__loader__,'archive',P(__file__).parent.parent/'fdm.py'))):
         raise ValueError('请先用 sh install.sh 安装同版 CLI')
-    args=[cli,'--root',manager.root,'--lock-timeout','300','--command-timeout',str(base.COMMAND_TIMEOUT),'backup','run']
+    args=[cli,'--root',manager.root,'--lock-timeout','300','--command-timeout',str(base.COMMAND_TIMEOUT),'--site',manager.c['site'],'backup','run']
     token='local'
     if a.offsite:
         path,token=target_directory(manager,a.offsite)
@@ -360,10 +375,21 @@ def verify_backup(folder):
     return m,batch,roles
 
 
+def check_site_archives(folder,manifest,roles):
+    # Bench v16 strips two path components when unpacking into the target site.
+    for role,area in (('public_files','public'),('private_files','private')):
+        with tarfile.open(folder/roles[role],'r:') as archive:
+            for member in archive:
+                parts=member.name.split('/')
+                if (parts[:2] not in (['.',manifest['site']],['sites',manifest['site']]) or
+                        parts[2:4]!=[area,'files'] or '..' in parts or not (member.isfile() or member.isdir())):
+                    raise ValueError('附件路径不符合站点和公开/私有目录: '+role)
+
+
 class BackupManager:
     def backup(self,kind='manual'):
         base=backup_root(self)
-        base.mkdir(mode=0o700,exist_ok=True)
+        base.mkdir(mode=0o700,parents=True,exist_ok=True)
         stamp=time.strftime('%Y%m%d-%H%M%S')+'-'+str(time.time_ns())
         final=base/stamp
         with tempfile.TemporaryDirectory(dir=base,prefix='.building-') as tmp:
@@ -402,7 +428,11 @@ class BackupManager:
             if m['mode']!=self.c['mode'] or json.loads((folder/'installed-apps.json').read_text())!=self.installed_apps():
                 raise ValueError('部署模式或已安装 APP 清单不匹配')
         print('恢复批次: '+batch); print(json.dumps(roles,ensure_ascii=False,indent=2))
-        self.app_site()
+        if self.multi:
+            if m.get('schema_version')!=3: raise ValueError('多站点恢复需要 V3 完整备份')
+            self.independent(self.site_names())
+            check_site_archives(folder,m,roles)
+        else: self.app_site()
         self.check_restore_keys(folder,roles)
         if dry_run:
             print('恢复预检通过，未执行写入。')
@@ -411,7 +441,7 @@ class BackupManager:
         if verify_backup(folder)[0]!=m: raise ValueError('确认期间备份发生变化')
         self.check_restore_keys(folder,roles)
         record=dict(action='restore',site=self.c['site'],site_changed=False,source=str(folder),batch=batch)
-        with self.maintenance(record):
+        with (self.site_guard(record) if self.multi else self.maintenance(record)):
             self.operation_record(record,phase='copy')
             self.check_restore_keys(folder,roles)
             self.restore_payload(record,folder,m,roles)
@@ -426,6 +456,7 @@ class BackupManager:
     def restore_payload(self,record,folder,m,roles):
         db,pub,priv=(folder/roles[role] for role in ('database','public_files','private_files'))
         target='/home/frappe/frappe-bench/sites/'+self.c['site']+'/private/backups/'
+        if self.multi: self.exec("mkdir","-p",target)
         for p in (db,pub,priv):
             if digest(p)!=m['files'][p.name]: raise ValueError('预检后备份发生变化')
             self.dc('cp',p,'backend:'+target+p.name)

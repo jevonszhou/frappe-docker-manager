@@ -36,6 +36,8 @@ class BackupManagement(unittest.TestCase):
         self.m.revisions = Mock(return_value={'crm':'commit','frappe':'image:v16'})
         self.m.site = Mock()
         self.m.app_site = Mock()
+        self.m.primary_site = self.m.c['site']
+        self.m.site_names = Mock(return_value=[self.m.primary_site])
         self.m.exec = Mock(return_value='{}')
         self.inventory = False
         self.names = ['20261226_121212-frappe_local'+suffix for suffix in fdm.BACKUP_SUFFIXES.values()]
@@ -50,7 +52,8 @@ class BackupManagement(unittest.TestCase):
                 dest.write_bytes(gzip.compress(b'SELECT 1;'))
             elif dest.name.endswith('.tar'):
                 with tarfile.open(dest,'w') as tar:
-                    info=tarfile.TarInfo('files/'+dest.name)
+                    area='private' if '-private-files' in dest.name else 'public'
+                    info=tarfile.TarInfo('./'+self.m.c['site']+'/'+area+'/files/'+dest.name)
                     info.size=3
                     tar.addfile(info,io.BytesIO(b'abc'))
             else:

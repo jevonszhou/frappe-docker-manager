@@ -95,7 +95,9 @@ from fdm_lib.deployment import (
     Deployment,
 )
 
-VERSION="0.3.0-alpha"
+from fdm_lib.sites import site_parser, site_name
+
+VERSION="0.3.1-alpha"
 
 TOOL_REPO = 'https://github.com/jevonszhou/frappe-docker-manager.git'
 
@@ -205,6 +207,7 @@ def main():
     p.add_argument('--lock-timeout',type=lock_timeout,default=30,help='操作锁等待秒数（默认 30）')
     p.add_argument('--debug',action='store_true',help='显示异常调用位置（不输出命令参数）')
     p.add_argument('--command-timeout',type=command_timeout,default=os.environ.get('FDM_COMMAND_TIMEOUT','3600'),help='每条部署外部命令的超时秒数，默认 3600')
+    p.add_argument('--site',type=site_name,help='临时指定站点，放在子命令前')
     sub=p.add_subparsers(dest='cmd',required=True)
     hist=sub.add_parser('history',help='命令事件或维护操作记录')
     hist.add_argument('--limit',type=event_limit,default=20)
@@ -219,6 +222,7 @@ def main():
     for n in ['app-install','app-uninstall']: sub.add_parser(n).add_argument('apps',nargs='+')
     backup_parser(sub)
     core_parser(sub)
+    site_parser(sub)
     config=sub.add_parser('config').add_subparsers(dest='action',required=True)
     config.add_parser('migrate').add_argument('--dry-run',action='store_true')
     r=sub.add_parser('restore'); r.add_argument('folder'); r.add_argument('--from-dir'); r.add_argument('--dry-run',action='store_true'); sub.add_parser('verify-backup').add_argument('folder'); sub.add_parser('update').add_argument('--tag',default='')
@@ -245,6 +249,10 @@ def main():
     sub.add_parser('check-update',help='检查 GitHub 工具版本')
     su=sub.add_parser('self-update',help='从 GitHub 更新工具'); su.add_argument('--yes',action='store_true')
     a=p.parse_args()
+    a.site_app=a.cmd in ('app-install','app-uninstall') or (a.cmd=='app' and a.action in ('install','uninstall'))
+    if a.site and not (a.site_app or a.cmd in ('backup','restore','list','migrate') or
+                       (a.cmd=='site' and a.action in ('clone','export'))):
+        p.error('此操作不能指定 --site')
     base.COMMAND_TIMEOUT=a.command_timeout
     if a.cmd in ('check-update','self-update'): return self_update(a.cmd=='check-update',getattr(a,'yes',False))
     if a.cmd=='verify-backup':
@@ -261,13 +269,13 @@ def main():
     if a.cmd=='backup' and (a.task in ('status','list','show') or (a.task=='prune' and not a.apply)):
         with operation_lock(root,a.lock_timeout,shared=True):
             return dispatch(root,a)
-    readonly=(a.cmd=='core' and a.action=='status') or a.cmd in ('status','list','available','version') or (
+    readonly=(a.cmd=='site' and (a.action=='list' or (a.action=='domains' and a.mode=='show'))) or (a.cmd=='core' and a.action=='status') or a.cmd in ('status','list','available','version') or (
         a.cmd=='app' and (a.action in ('search','releases','branches') or
                           (a.action=='registry' and a.registry_action=='list')))
     with operation_lock(root,a.lock_timeout,shared=readonly):
         if a.cmd=='acknowledge':
             return acknowledge(root,a.id)
-        name=a.cmd+' '+a.action if a.cmd in ('app','config','core') else a.cmd
+        name=a.cmd+' '+a.action if a.cmd in ('app','config','core','site') else a.cmd
         a.write_deployment=not readonly
         if a.cmd=='backup': name+=' '+(a.task or 'run')
         if not readonly: guard_mutation(root,a)
@@ -294,6 +302,24 @@ def dispatch(root,a):
     if a.cmd=='config': return migrate(m,a.dry_run)
     if getattr(a,'write_deployment',False) and m.state.exists():
         migrate(m)
+    if a.cmd=='site': return m.manage_sites(a)
+    if getattr(a,'site_app',False) or a.cmd in ('list','backup','restore','migrate'):
+        chosen=getattr(a,'site',None) or (m.c['site'] if getattr(a,'scheduled_target',None) else m.selected())
+        if a.cmd=='backup' and a.task in ('list','show','status','unschedule','copy','prune','init-target'):
+            m.c=dict(m.c,site=site_name(chosen))
+        elif a.cmd!='backup' or chosen!=m.c['site'] or getattr(a,'site',None):
+            names=m.site_names()
+            m.scope(chosen,names)
+            print('目标站点:',chosen)
+            if m.multi and getattr(a,'site_app',False):
+                if (getattr(a,'ref',None) or getattr(a,'latest',False) or getattr(a,'all',False)
+                        or getattr(a,'assets','auto')!='auto' or getattr(a,'dirty','ask')!='ask'):
+                    raise ValueError('共享 Bench 只支持已部署 APP，不支持变更源码、版本或资源')
+                if a.cmd=='app': return m.scoped_app(a.action,a.names)
+                return m.scoped_app(a.cmd[4:],a.apps)
+            if m.multi and a.cmd=='migrate':
+                with m.site_guard(dict(action='site_migrate',site=chosen)): m.site('migrate')
+                return
     if a.cmd=='core':
         if a.action=='status':
             print(json.dumps(m.core_layout(),indent=2))
